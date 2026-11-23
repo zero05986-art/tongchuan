@@ -280,6 +280,20 @@ svg.ic{width:18px;height:18px;flex:none;stroke:currentColor;fill:none;stroke-wid
 .side-foot svg.ic{width:16px;height:16px}
 .scard .e svg.ic{width:20px;height:20px}
 .tips b{font-weight:600}
+
+.seg .tm{display:flex;flex-direction:column;align-items:flex-start;gap:6px}
+.seg .play{display:none;width:28px;height:28px;border-radius:50%;place-items:center;color:var(--accent);background:var(--accent-soft);opacity:0;transition:opacity .12s}
+.seg .play svg.ic{width:13px;height:13px;margin-left:2px}
+.seg.has-au .play{display:grid}
+.seg:hover .play,.seg.playing .play,.seg .play:focus-visible{opacity:1}
+@media (hover:none){ .seg.has-au .play{opacity:.85} }
+.seg.playing .play{background:var(--accent);color:#fff}
+.seg.playing{background:var(--marker-soft);border-radius:12px;margin:0 -12px;padding-left:12px;padding-right:12px;border-bottom-color:transparent}
+.play-pill{position:absolute;left:50%;transform:translateX(-50%);bottom:calc(84px + env(safe-area-inset-bottom));z-index:5;display:none;align-items:center;gap:8px;
+  background:var(--ink);color:#fff;padding:8px 14px;border-radius:999px;font-size:13px;box-shadow:var(--shadow);white-space:nowrap}
+.play-pill.show{display:flex}
+.play-pill svg.ic{width:12px;height:12px}
+.play-pill b{font-weight:650;color:var(--marker)}
 </style>
 </head>
 <body>
@@ -368,7 +382,8 @@ svg.ic{width:18px;height:18px;flex:none;stroke:currentColor;fill:none;stroke-wid
       </div>
     </div>
 
-    <button class="jump" id="jump">↓ 回到最新</button>
+    <button class="play-pill" id="playPill"><i data-ic="stop"></i><span>正在播放</span><b>停止</b></button>
+      <button class="jump" id="jump">↓ 回到最新</button>
 
     <div class="dock" id="dock" style="display:none">
       <button class="ib" id="fontDown" title="字号变小" aria-label="字号变小">A−</button>
@@ -578,6 +593,8 @@ const IC = {
   install:'<rect x="6.5" y="2.5" width="11" height="19" rx="2.5"/><path d="M12 7.5v6M9.5 11l2.5 2.5 2.5-2.5"/>',
   list:'<path d="M4 6.5h16M4 12h16M4 17.5h10"/>',
   chev:'<path d="m7 10 5 5 5-5"/>',
+  play:'<path d="M8 5.5v13l10.5-6.5z" fill="currentColor" stroke="none"/>',
+  stop:'<rect x="6.5" y="6.5" width="11" height="11" rx="2" fill="currentColor" stroke="none"/>',
   scissors:'<circle cx="6" cy="6.5" r="2.5"/><circle cx="6" cy="17.5" r="2.5"/><path d="M8.2 7.8 20 17M8.2 16.2 20 7"/>',
   more:'<circle cx="5.5" cy="12" r="1.3" fill="currentColor"/><circle cx="12" cy="12" r="1.3" fill="currentColor"/><circle cx="18.5" cy="12" r="1.3" fill="currentColor"/>',
   mic:'<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21"/>',
@@ -846,6 +863,7 @@ function renderMain(){
   else { showPanel('pQA'); renderQA(s); }
 }
 function openSession(id, t){
+  if (player.segId && player.sid !== id) stopPlay();
   if ($('title').getAttribute('contenteditable') === 'true') $('title').blur();
   viewId = id; if (t) tab = t; else if (id !== recId && getS(id) && getS(id).segments.length && !t) tab = tab || 'subs';
   ls.set('lt_lastView', id);
@@ -869,12 +887,15 @@ function renderSeg(x, s){
   let el = segNodes.get(x.id);
   if (!el){
     el = document.createElement('div'); el.className = 'seg';
-    el.innerHTML = '<div class="tm"></div><div><div class="src"></div><div class="zh"></div></div>';
+    el.innerHTML = '<div class="tm"><span class="tt"></span><button class="play" aria-label="从这句开始听录音" title="从这句开始听录音">' + ic('play') + '</button></div><div><div class="src"></div><div class="zh"></div></div>';
     el.querySelector('.zh').onclick = () => { if (x.status === 'err') translate(x, s); };
+    el.querySelector('.play').onclick = e => { e.stopPropagation(); if (player.segId === x.id) stopPlay(); else playFrom(s, x.id); };
     $('segList').appendChild(el); segNodes.set(x.id, el);
     $('subsEmpty').style.display = 'none';
   }
-  el.querySelector('.tm').textContent = hm(x.t);
+  el.querySelector('.tm .tt').textContent = hm(x.t);
+  el.classList.toggle('has-au', !!(x.au && x.au.length));
+  el.classList.toggle('playing', player.segId === x.id);
   el.querySelector('.src').textContent = x.src;
   el.querySelector('.src').title = x.src0 ? '校对前：' + x.src0 : '';
   el.classList.toggle('fixed', !!x.src0 || !!x.fixed);
@@ -882,6 +903,66 @@ function renderSeg(x, s){
   zh.className = 'zh' + (x.status === 'pending' && !x.zh ? ' pending' : '') + (x.status === 'err' ? ' err' : '');
   zh.textContent = x.status === 'err' ? '⚠ ' + (x.errMsg || '翻译失败') + ' · 点这里重试' : (x.zh || '翻译中…');
 }
+/* ================= 点一句就能听这句的录音 ================= */
+const player = { ctx: null, tok: 0, src: null, segId: null, sid: null };
+function markPlaying(id){
+  const old = player.segId && segNodes.get(player.segId); if (old) old.classList.remove('playing');
+  player.segId = id;
+  const el = id && segNodes.get(id);
+  if (el){
+    el.classList.add('playing');
+    // 跟着播放往下走；用户自己在翻的时候不抢滚动
+    if (Date.now() - userScrollAt > 4000){
+      const r = el.getBoundingClientRect(), p = $('pSubs').getBoundingClientRect();
+      if (r.top < p.top + 60 || r.bottom > p.bottom - 120) el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    }
+  }
+  const pill = $('playPill');
+  if (id){ const s = getS(player.sid), x = s && s.segments.find(y => y.id === id); pill.querySelector('span').textContent = '正在播放 ' + (x ? hm(x.t) : ''); pill.classList.add('show'); }
+  else pill.classList.remove('show');
+}
+function stopPlay(){
+  player.tok++;
+  try{ player.src && player.src.stop(); }catch(e){}
+  player.src = null; markPlaying(null);
+}
+function playChunk(f, tok){
+  return new Promise(res => {
+    if (tok !== player.tok) return res();
+    let peak = 0; for (let i = 0; i < f.length; i += 4){ const v = Math.abs(f[i]); if (v > peak) peak = v; }
+    const g = peak > 0 ? Math.min(8, 0.7 / peak) : 1;
+    const b = player.ctx.createBuffer(1, f.length, 16000), d = b.getChannelData(0);
+    for (let i = 0; i < f.length; i++) d[i] = Math.max(-1, Math.min(1, f[i] * g));
+    const src = player.ctx.createBufferSource(); src.buffer = b; src.connect(player.ctx.destination);
+    src.onended = () => res(); player.src = src; src.start();
+  });
+}
+async function playFrom(s, segId){
+  if (recId){ toast('正在记录时不能放录音（会被麦克风录进去），先停止记录'); return; }
+  stopPlay(); const tok = player.tok; player.sid = s.id;
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!player.ctx) player.ctx = new AC();
+  try{ await player.ctx.resume(); }catch(e){}
+  const i0 = s.segments.findIndex(x => x.id === segId); if (i0 < 0) return;
+  const played = new Set(); let any = false;
+  for (let i = i0; i < s.segments.length; i++){
+    const x = s.segments[i], ids = (x.au || []).filter(id => !played.has(id));
+    if (!ids.length) continue;
+    if (tok !== player.tok) return;
+    markPlaying(x.id);
+    for (const id of ids){
+      played.add(id);
+      const rec = await DB.audGet(s.id + '|' + id);
+      if (tok !== player.tok) return;
+      if (!rec) continue;
+      any = true; await playChunk(muDec(rec.mu), tok);
+      if (tok !== player.tok) return;
+    }
+  }
+  if (!any) toast('这一段没有保存录音（录音只保留 30 天，旧版本记的没有录音）', 3500);
+  if (tok === player.tok) stopPlay();
+}
+
 function setLive(t){
   const show = !!t && viewId === recId && tab === 'subs';
   $('live').style.display = show ? '' : 'none';
@@ -1375,6 +1456,7 @@ async function keepAwake(){ try{ if ('wakeLock' in navigator && wantRun) wakeLoc
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') keepAwake(); });
 
 function startRec4(id){
+  stopPlay();
   if (useWhisper()){
     if (!settings.apiKey.trim()){ toast('先在设置里填好 API Key'); openSettings(); return; }
     if (recId && recId !== id) stopRec();
@@ -2015,6 +2097,7 @@ async function rebuildFromAudio(s, show){
   }
   return sents.map((x, i) => ({ id: uid(), src: x.text, zh: zh[i], status: zh[i] ? 'done' : 'err', errMsg: zh[i] ? '' : '翻译失败，可在菜单里重试', t: x.t, au: x.au, conf: x.conf, rebuilt: true }));
 }
+$('playPill').onclick = () => stopPlay();
 $('mRebuild').onclick = async () => {
   const s = getS(viewId); closeMask('moreMask'); if (!s) return;
   if (recId === s.id){ toast('先停止记录'); return; }
