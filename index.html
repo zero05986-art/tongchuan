@@ -564,9 +564,9 @@ function openMask(id){ $(id).classList.add('show'); }
 function closeMask(id){ $(id).classList.remove('show'); }
 document.querySelectorAll('.mask').forEach(m => m.addEventListener('click', e => { if (e.target === m) m.classList.remove('show'); }));
 document.querySelectorAll('[data-close]').forEach(b => b.onclick = () => closeMask(b.dataset.close));
-function confirmBox(title, text, yes = '确定'){
+function confirmBox(title, text, yes = '确定', no = '取消'){
   return new Promise(res => {
-    $('confirmTitle').textContent = title; $('confirmText').textContent = text; $('confirmYes').textContent = yes;
+    $('confirmTitle').textContent = title; $('confirmText').textContent = text; $('confirmYes').textContent = yes; $('confirmNo').textContent = no;
     openMask('confirmMask');
     $('confirmYes').onclick = () => { closeMask('confirmMask'); res(true); };
     $('confirmNo').onclick = () => { closeMask('confirmMask'); res(false); };
@@ -1483,7 +1483,14 @@ function stopRec(){
   const s = getS(was); if (s) markDirty(s);
   renderSide(); renderMain();
 }
-$('btnRec').onclick = () => { if (recId && recId === viewId) stopRec(); else startRec4(viewId); };
+$('btnRec').onclick = async () => {
+  if (recId && recId === viewId){
+    const s = getS(recId);
+    // 上课时点停止：多半是课间休息。提醒一下不用停，免得下半节忘了重新开
+    if (s && s.scene === 'class' && !await confirmBox('课间休息不用停', '记录开着就行：课间没人讲话时不会出字幕，也不会乱出字；老师一开口会自动接上，下半节就不会忘了开。真下课了再点“结束并总结”。', '还是停止', '继续开着')) return;
+    stopRec();
+  } else startRec4(viewId);
+};
 $('btnEnd').onclick = () => {
   const s = getS(viewId); stopRec(); flushSave();
   if (s && s.segments.length){ tab = 'sum'; renderMain(); if (!s.summary && settings.apiKey) generateSummary(s); }
