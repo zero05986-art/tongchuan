@@ -294,15 +294,25 @@ svg.ic{width:18px;height:18px;flex:none;stroke:currentColor;fill:none;stroke-wid
 .play-pill.show{display:flex}
 .play-pill svg.ic{width:12px;height:12px}
 .play-pill b{font-weight:650;color:var(--marker)}
+
+.app{transition:grid-template-columns .22s ease}
+.side-hide{margin-left:auto;width:32px;height:32px;border-radius:9px;display:grid;place-items:center;color:var(--faint)}
+.side-hide:hover{background:color-mix(in srgb,var(--text) 7%,transparent);color:var(--text)}
+@media (min-width:901px){
+  .app.side-collapsed{grid-template-columns:0 1fr}
+  .app.side-collapsed .side{overflow:hidden;border-right:0;visibility:hidden}
+  .app.side-collapsed .menu-btn{display:grid}
+}
 </style>
 </head>
 <body>
-<div class="app">
+<div class="app" id="app">
   <!-- 侧栏：记录列表 -->
   <aside class="side" id="side">
     <div class="brand">
       <div class="logo">译</div>
       <div><b>实时同传</b><small>听课 · 看番 · 复习</small></div>
+      <button class="side-hide" id="btnSideHide" aria-label="收起侧栏" title="收起侧栏"><i data-ic="panel"></i></button>
     </div>
     <button class="new-btn" id="btnNew"><i data-ic="plus"></i>新建记录</button>
     <div class="search"><span><i data-ic="search"></i></span><input id="search" placeholder="搜索标题或字幕内容" autocomplete="off"></div>
@@ -593,6 +603,7 @@ const IC = {
   install:'<rect x="6.5" y="2.5" width="11" height="19" rx="2.5"/><path d="M12 7.5v6M9.5 11l2.5 2.5 2.5-2.5"/>',
   list:'<path d="M4 6.5h16M4 12h16M4 17.5h10"/>',
   chev:'<path d="m7 10 5 5 5-5"/>',
+  panel:'<rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="M9.5 4.5v15M15.5 10l-2 2 2 2"/>',
   play:'<path d="M8 5.5v13l10.5-6.5z" fill="currentColor" stroke="none"/>',
   stop:'<rect x="6.5" y="6.5" width="11" height="11" rx="2" fill="currentColor" stroke="none"/>',
   scissors:'<circle cx="6" cy="6.5" r="2.5"/><circle cx="6" cy="17.5" r="2.5"/><path d="M8.2 7.8 20 17M8.2 16.2 20 7"/>',
@@ -820,7 +831,15 @@ function courseOf(s){
 }
 function openSide(){ $('side').classList.add('open'); $('scrim').classList.add('show'); }
 function closeSide(){ $('side').classList.remove('open'); $('scrim').classList.remove('show'); }
-$('btnSide').onclick = openSide; $('scrim').onclick = closeSide;
+const wide = () => innerWidth > 900;
+function setSideCollapsed(on){
+  $('app').classList.toggle('side-collapsed', on);
+  settings.sideCollapsed = on; saveSettings();
+}
+$('btnSide').onclick = () => { if (wide()) setSideCollapsed(false); else openSide(); };
+$('btnSideHide').onclick = () => { if (wide()) setSideCollapsed(true); else closeSide(); };
+$('scrim').onclick = closeSide;
+if (settings.sideCollapsed) $('app').classList.add('side-collapsed');
 
 /* ================= 主视图 ================= */
 function showPanel(name){
