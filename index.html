@@ -303,6 +303,20 @@ svg.ic{width:18px;height:18px;flex:none;stroke:currentColor;fill:none;stroke-wid
   .app.side-collapsed .side{overflow:hidden;border-right:0;visibility:hidden}
   .app.side-collapsed .menu-btn{display:grid}
 }
+
+.seg.stu .src::before{content:'同学';font-family:-apple-system,"PingFang SC",sans-serif;font-size:11px;font-weight:600;color:var(--warn);border:1px solid color-mix(in srgb,var(--warn) 45%,transparent);border-radius:5px;padding:0 5px;margin-right:8px;vertical-align:2px}
+.seg.stu .zh{color:var(--muted)}
+.slides-bar{border:1px dashed var(--line);border-radius:12px;padding:12px 14px;margin:0 0 18px;background:var(--card)}
+.sum-empty + .slides-bar,.sum-empty .slides-bar{margin-top:18px;text-align:left}
+.sl-head{display:flex;gap:10px;align-items:baseline;flex-wrap:wrap;font-size:14px}
+.sl-head span{color:var(--muted);font-size:12.5px}
+.sl-list{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
+.sl-file{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);border-radius:9px;padding:5px 6px 5px 10px;font-size:13px;max-width:100%}
+.sl-file small{color:var(--faint)}
+.sl-file button{width:22px;height:22px;border-radius:6px;color:var(--muted)}
+.sl-file button:hover{background:var(--accent-soft);color:var(--rec)}
+.sl-add{display:inline-flex;align-items:center;gap:5px;border-radius:9px;padding:6px 12px;font-size:13px;font-weight:600;color:var(--accent);background:var(--accent-soft)}
+.sl-add svg.ic,.sl-file svg.ic{width:14px;height:14px}
 </style>
 </head>
 <body>
@@ -514,6 +528,7 @@ svg.ic{width:18px;height:18px;flex:none;stroke:currentColor;fill:none;stroke-wid
     <button id="mToggleSrc"><i data-ic="eye"></i><span>隐藏原文</span></button>
     <button id="mRetry"><i data-ic="retry"></i>重试翻译失败的句子</button>
     <button id="mRebuild"><i data-ic="headphones"></i>用录音重新识别整节课</button>
+    <button id="mSlides"><i data-ic="doc"></i>添加课件（PDF / PPT）</button>
     <button id="mTrim"><i data-ic="scissors"></i>删掉多录的部分…</button>
     <hr>
     <button id="mWord"><i data-ic="doc"></i>导出 Word（笔记 + 原文 + 译文）</button>
@@ -918,6 +933,7 @@ function renderSeg(x, s){
   el.querySelector('.src').textContent = x.src;
   el.querySelector('.src').title = x.src0 ? '校对前：' + x.src0 : '';
   el.classList.toggle('fixed', !!x.src0 || !!x.fixed);
+  el.classList.toggle('stu', x.spk === 'S');
   const zh = el.querySelector('.zh');
   zh.className = 'zh' + (x.status === 'pending' && !x.zh ? ' pending' : '') + (x.status === 'err' ? ' err' : '');
   zh.textContent = x.status === 'err' ? '⚠ ' + (x.errMsg || '翻译失败') + ' · 点这里重试' : (x.zh || '翻译中…');
@@ -1601,7 +1617,7 @@ function transcript(s, maxChars){
   const lines = s.segments.map(x => {
     const sec = Math.round((x.t - t0) / 1000);
     // 原文和实时译文一起给：原文偶尔听错，但译文往往已经按上下文纠正过，两者互相印证
-    return '[' + pad(Math.floor(sec / 60)) + ':' + pad(sec % 60) + '] ' + x.src + (x.zh && x.status !== 'err' ? '\n    中：' + x.zh : '');
+    return '[' + pad(Math.floor(sec / 60)) + ':' + pad(sec % 60) + '] ' + (x.spk === 'S' ? '【同学】' : '') + x.src + (x.zh && x.status !== 'err' ? '\n    中：' + x.zh : '');
   });
   let text = lines.join('\n');
   if (maxChars && text.length > maxChars) text = '（前面省略）\n' + text.slice(-maxChars);
@@ -1626,12 +1642,25 @@ function sumPrompt(s){
     '## 三、核心知识点（每个知识点一个 ### 小节，下面分：是什么 / 为什么重要 / 怎么用或怎么算 / 老师举的例子 / 老师的关键原话（英文原句））\n' +
     '## 四、公式与方法步骤（逐个符号解释，写出计算或操作步骤；Stata 等软件命令单独列出）\n' +
     '## 五、重要术语（格式：- **英文术语** 中文：一句话解释）\n' +
-    '## 六、老师强调的重点、可能的考点、作业与通知\n' +
-    '## 七、容易混淆的地方（对比说明）\n' +
-    '## 八、课堂里没听清或存疑的地方（逐字稿中仍不确定的内容，说明你的推断）\n' +
-    '## 九、自测题（5 道，题目用英文，答案用中英文）' + rule;
+    '## 六、课堂问答（老师提的问题 → 同学怎么答 → 老师给的正确答案或纠正）\n' +
+    '## 七、老师强调的重点、可能的考点、作业与通知\n' +
+    '## 八、容易混淆的地方（对比说明）\n' +
+    '## 九、课堂里没听清或存疑的地方（逐字稿中仍不确定的内容，说明你的推断）\n' +
+    '## 十、自测题（5 道，题目用英文，答案用中英文）' + rule +
+    '\n\n关于说话人：标了【同学】的是学生说的（回答、提问、讨论），没标的是老师。同学的回答不一定对，一切以老师的讲解、确认或纠正为准；不要把同学答错的内容当成知识点写进笔记，只在“课堂问答”里记录，并写明老师给的正确答案。（说话人是按音量和内容推断的，偶尔会分错，请结合上下文判断。）' +
+    (s.slides && s.slides.length ? '\n\n关于课件：另附了本节课件的文字。课件是最可靠的依据——用它核对术语拼写、公式和定义，逐字稿里听错的术语按课件改正；笔记的结构参考课件的章节顺序；老师讲解、举例和强调的内容以逐字稿为准。课件里有、但老师课上没讲的内容，放在最后单独一节“## 十一、课件补充（课上未讲）”，简要列出。' : '');
 }
 let sumBusy = null;
+function slidesBar(s){
+  const list = s.slides || [];
+  return '<div class="slides-bar"><div class="sl-head"><b>课件</b><span>加上本节的 PDF 或 PPT，笔记会以课件为准核对术语和公式</span></div>' +
+    '<div class="sl-list">' + list.map((f, i) => '<span class="sl-file">' + ic('doc') + esc(f.name) + '<small>' + f.pages + ' 页</small><button data-rm="' + i + '" aria-label="移除">×</button></span>').join('') +
+    '<button class="sl-add" id="btnAddSlides">' + ic('plus') + '添加课件</button></div></div>';
+}
+function bindSlidesBar(s){
+  const b = $('btnAddSlides'); if (b) b.onclick = () => pickSlides(s);
+  document.querySelectorAll('.sl-file button[data-rm]').forEach(x => x.onclick = () => { s.slides.splice(+x.dataset.rm, 1); markDirty(s); renderSummary(s); });
+}
 function renderSummary(s){
   const el = $('sumInner');
   if (sumBusy === s.id) return; // 生成中，由生成过程渲染
@@ -1641,18 +1670,123 @@ function renderSummary(s){
   if (!s.summary){
     el.innerHTML = '<div class="sum-empty"><div class="big">✨</div>根据这次的 ' + s.segments.length + ' 句字幕，用 AI 整理成复习笔记：<br>' +
       (s.scene === 'class' ? '知识点、术语表、考点、自测题' : s.scene === 'anime' ? '剧情梗概、角色、精彩台词、语言学习' : '要点、待办、关键信息') +
-      '<br><br><button class="btn primary" id="btnGen">生成笔记</button></div>';
-    $('btnGen').onclick = () => generateSummary(s); return;
+      '<br><br><button class="btn primary" id="btnGen">生成笔记</button></div>' + (s.scene === 'class' ? slidesBar(s) : '');
+    $('btnGen').onclick = () => generateSummary(s); bindSlidesBar(s); return;
   }
   el.innerHTML = '<div class="sum-tools"><button class="btn" id="btnSumWord">📄 导出 Word</button><button class="btn" id="btnSumShare">📤 分享</button><button class="btn" id="btnSumCopy">复制笔记</button><button class="btn" id="btnSumRe">校对并重新生成</button></div>' +
+    (s.scene === 'class' ? slidesBar(s) : '') +
     '<div class="md">' + md(s.summary) + '</div>' +
     (s.summaryAt ? '<p class="progress" style="margin-top:24px">生成于 ' + dateLabel(s.summaryAt) + ' ' + hm(s.summaryAt) + ' · 基于 ' + (s.summaryCount || s.segments.length) + ' 句字幕' +
       (s.summaryCount && s.summaryCount < s.segments.length ? '（之后又新增了 ' + (s.segments.length - s.summaryCount) + ' 句，可重新生成）' : '') + '</p>' : '');
   $('btnSumCopy').onclick = async () => { try{ await navigator.clipboard.writeText(s.summary); toast('已复制'); }catch(e){ toast('复制失败，可用“导出 Word”'); } };
+  bindSlidesBar(s);
   $('btnSumWord').onclick = () => exportWord(s, false);
   $('btnSumShare').onclick = () => exportWord(s, true);
   $('btnSumRe').onclick = async () => { if (await confirmBox('校对并重新生成笔记？', '会再检查一遍可疑的句子（重新听录音、重新翻译），然后覆盖当前这份笔记。', '开始')) generateSummary(s); };
 }
+/* ---------- 课件：读出 PDF / PPT 里的文字 ---------- */
+function slidesText(s, max){
+  if (!s.slides || !s.slides.length) return '';
+  let t = s.slides.map(f => '《' + f.name + '》\n' + f.text).join('\n\n');
+  if (t.length > max) t = t.slice(0, max) + '\n（课件后面还有，太长省略）';
+  return '【本节课件文字】\n' + t + '\n\n';
+}
+let pdfjsP = null;
+function loadPdfJs(){
+  if (window.pdfjsLib) return Promise.resolve(window.pdfjsLib);
+  return pdfjsP = pdfjsP || new Promise((res, rej) => {
+    const sc = document.createElement('script');
+    sc.src = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js';
+    sc.onload = () => { window.pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js'; res(window.pdfjsLib); };
+    sc.onerror = () => { pdfjsP = null; rej(new Error('读 PDF 的组件没加载成功，检查一下网络')); };
+    document.head.appendChild(sc);
+  });
+}
+async function pdfText(buf){
+  const lib = await loadPdfJs();
+  const doc = await lib.getDocument({ data: buf }).promise, pages = [];
+  for (let i = 1; i <= doc.numPages; i++){
+    const tc = await (await doc.getPage(i)).getTextContent();
+    let line = '', out = [], lastY = null;
+    tc.items.forEach(it => { const y = it.transform ? Math.round(it.transform[5]) : 0; if (lastY !== null && Math.abs(y - lastY) > 3){ out.push(line); line = ''; } line += it.str; lastY = y; });
+    out.push(line);
+    pages.push(out.map(l => l.replace(/\s+/g, ' ').trim()).filter(Boolean).join('\n'));
+  }
+  return pages;
+}
+// .pptx 是 zip：找出 ppt/slides/slideN.xml 和讲者备注，取出 <a:t> 里的文字
+async function unzipEntries(buf, want){
+  const dv = new DataView(buf), u8 = new Uint8Array(buf);
+  let e = buf.byteLength - 22; while (e > 0 && dv.getUint32(e, true) !== 0x06054b50) e--;
+  if (e <= 0) throw new Error('不是有效的 .pptx 文件');
+  let p = dv.getUint32(e + 16, true); const n = dv.getUint16(e + 10, true), out = {};
+  const dec = new TextDecoder();
+  for (let i = 0; i < n; i++){
+    const method = dv.getUint16(p + 10, true), csize = dv.getUint32(p + 20, true), nl = dv.getUint16(p + 28, true), xl = dv.getUint16(p + 30, true), cl = dv.getUint16(p + 32, true), off = dv.getUint32(p + 42, true);
+    const name = dec.decode(u8.subarray(p + 46, p + 46 + nl));
+    p += 46 + nl + xl + cl;
+    if (!want.test(name)) continue;
+    const lo = off + 30 + dv.getUint16(off + 26, true) + dv.getUint16(off + 28, true), data = u8.subarray(lo, lo + csize);
+    out[name] = method === 0 ? dec.decode(data) : await new Response(new Blob([data]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).text();
+  }
+  return out;
+}
+async function pptxText(buf){
+  const files = await unzipEntries(buf, /^ppt\/(slides\/slide|notesSlides\/notesSlide)\d+\.xml$/);
+  const txt = xml => xml.split(/<\/a:p>/).map(p => (p.match(/<a:t>([^<]*)<\/a:t>/g) || []).map(t => t.replace(/<\/?a:t>/g, '')).join('')).map(t => t.replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'").trim()).filter(Boolean).join('\n');
+  const num = k => +k.match(/(\d+)\.xml$/)[1];
+  const slides = Object.keys(files).filter(k => /slides\/slide/.test(k)).sort((a, b) => num(a) - num(b));
+  return slides.map(k => { const nt = files['ppt/notesSlides/notesSlide' + num(k) + '.xml']; const notes = nt ? txt(nt).replace(/^\d+$/m, '').trim() : ''; return txt(files[k]) + (notes ? '\n（讲者备注）' + notes : ''); });
+}
+function pickSlides(s){
+  const inp = document.createElement('input'); inp.type = 'file'; inp.multiple = true;
+  inp.accept = '.pdf,.pptx,application/pdf,application/vnd.openxmlformats-officedocument.presentationml.presentation';
+  inp.onchange = async () => {
+    s.slides = s.slides || [];
+    for (const f of inp.files){
+      try{
+        toast('正在读取 ' + f.name + '…', 20000);
+        const buf = await f.arrayBuffer();
+        let pages;
+        if (/\.pdf$/i.test(f.name) || f.type === 'application/pdf') pages = await pdfText(buf);
+        else if (/\.pptx$/i.test(f.name)) pages = await pptxText(buf);
+        else { toast('老版 .ppt 读不了，请先另存为 PDF 或 .pptx', 4000); continue; }
+        const text = pages.map((t, i) => '--- 第 ' + (i + 1) + ' 页 ---\n' + t).join('\n').slice(0, 80000);
+        if (!pages.join('').trim()){ toast(f.name + ' 里读不出文字（可能是扫描版图片）', 4000); continue; }
+        s.slides = s.slides.filter(x => x.name !== f.name);
+        s.slides.push({ name: f.name, pages: pages.length, text });
+        toast('已加上课件：' + f.name + '（' + pages.length + ' 页）', 2500);
+      }catch(e){ toast('读取失败：' + e.message, 4000); }
+    }
+    markDirty(s); flushSave(); if (viewId === s.id && tab === 'sum') renderSummary(s);
+  };
+  inp.click();
+}
+
+/* ---------- 区分说话的人：老师 / 同学 ----------
+   声音：老师离麦克风近、音量稳定；同学一般在远处，音量小一截。
+   内容：老师提问后紧跟的简短回答、“I think…”，之后老师说 “Good / Not quite”。两者结合交给 AI 判断。 */
+async function labelSpeakers(s, show){
+  const segs = s.segments; if (segs.length < 4) return;
+  show('区分老师和同学说的话…');
+  const aud = await DB.audList(s.id), rmsOf = new Map();
+  aud.forEach(a => { const u = new Uint8Array(a.mu); let q = 0, n = 0; for (let i = 0; i < u.length; i += 6){ const v = (Math.pow(256, (u[i] & 0x7f) / 127) - 1) / 255; q += v * v; n++; } rmsOf.set(a.id, Math.sqrt(q / Math.max(1, n))); });
+  const vols = segs.map(x => { const r = (x.au || []).map(id => rmsOf.get(id)).filter(v => v != null); return r.length ? r.reduce((a, b) => a + b, 0) / r.length : null; });
+  const known = vols.filter(v => v != null).sort((a, b) => a - b), ref = known.length ? known[Math.floor(known.length * 0.6)] : null;
+  const B = 80, stu = new Set();
+  for (let i = 0; i < segs.length; i += B){
+    show('区分老师和同学说的话：第 ' + (i + 1) + '–' + Math.min(segs.length, i + B) + ' 句…');
+    const lines = segs.slice(i, i + B).map((x, k) => (i + k + 1) + ' | ' + (ref && vols[i + k] != null ? (vols[i + k] / ref).toFixed(1) : '?') + ' | ' + x.src).join('\n');
+    try{
+      const r = await streamChat([{ role:'system', content:'下面是一节大学课（' + (s.topic || '') + '）的语音识别稿，每行：编号 | 相对音量 | 原文。老师讲课的音量大约是 1.0；坐在远处的同学说话通常更小声（大约 0.4–0.7），但老师走动时音量也会变小，所以音量只作参考，主要看内容：老师提问后紧接着的简短回答、学生的提问、“I think / maybe / is it…”这种不确定的回答、之后老师说“Good / Exactly / Not quite / Anyone else?”。大部分行都是老师说的，拿不准就算老师。只返回 JSON：{"s":[学生说的行的编号,...]}。' },
+        { role:'user', content: lines }], null, { temperature:0.1, max_tokens:500, timeout:60000 });
+      const j = jsonFrom(r); (j && j.s || []).forEach(n => { if (n >= i + 1 && n <= i + B) stu.add(n - 1); });
+    }catch(e){}
+  }
+  segs.forEach((x, i) => { const v = stu.has(i) ? 'S' : undefined; if (x.spk !== v){ if (v) x.spk = v; else delete x.spk; renderSeg(x, s); } });
+  markDirty(s);
+}
+
 /* ---------- 校对：把可疑的句子重新听一遍、重新翻译，再写笔记 ---------- */
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 function jsonFrom(t){ const m = (t || '').match(/\{[\s\S]*\}|\[[\s\S]*\]/); if (!m) return null; try{ return JSON.parse(m[0]); }catch(e){ return null; } }
@@ -1702,7 +1836,7 @@ async function proofread(s, show){
       return '[' + (n + 1) + ']\n上下文：' + ctx + '\n原识别：' + x.src + (reheard.get(x.id) ? '\n重新听到（这段录音完整重识别，可能包含前后句的内容）：' + reheard.get(x.id) : '') + '\n原译文：' + (x.zh || '');
     }).join('\n\n');
     try{
-      const r = await streamChat([{ role:'system', content: '你是大学课堂同声传译的课后校对员，课程：' + (s.topic || '大学课程') + '。译文要求：自然、口语化、像中国老师讲课，不要翻译腔；专业术语第一次出现时在中文后括注英文。\n\n现在是课后校对：下面每条给出编号、上下文、原识别结果、（如果有）重新听录音得到的识别结果和原译文。请结合上下文和课程主题，判断老师这一句真正说的是什么，给出改正后的原文（只写这一句，不要带上前后句），并重新翻译成自然的中文。只返回 JSON 数组：[{"n":编号,"en":"改正后的原文","zh":"新译文"}]。' + glossaryText() },
+      const r = await streamChat([{ role:'system', content: '你是大学课堂同声传译的课后校对员，课程：' + (s.topic || '大学课程') + '。译文要求：自然、口语化、像中国老师讲课，不要翻译腔；专业术语第一次出现时在中文后括注英文。\n\n' + (s.slides && s.slides.length ? '\n\n本节课件的文字（用来核对术语怎么拼）：\n' + slidesText(s, 4000) : '') + '\n\n现在是课后校对：下面每条给出编号、上下文、原识别结果、（如果有）重新听录音得到的识别结果和原译文。请结合上下文和课程主题，判断老师这一句真正说的是什么，给出改正后的原文（只写这一句，不要带上前后句），并重新翻译成自然的中文。只返回 JSON 数组：[{"n":编号,"en":"改正后的原文","zh":"新译文"}]。' + glossaryText() },
         { role:'user', content: items }], null, { temperature:0.2, max_tokens:3000, timeout:90000 });
       const arr = jsonFrom(r);
       (Array.isArray(arr) ? arr : []).forEach(o => {
@@ -1733,6 +1867,7 @@ async function generateSummary(s){
     show('校对中：先把听得不确定的句子检查一遍…');
     const fixedN = await proofread(s, t => show(t));
     if (fixedN) toast('已校对并更新 ' + fixedN + ' 句字幕', 3000);
+    if (s.scene === 'class'){ try{ await labelSpeakers(s, t => show(t)); }catch(e){} }
     const full = transcript(s);
     let material = full, note = '';
     const LIMIT = 45000;
@@ -1754,7 +1889,7 @@ async function generateSummary(s){
     let shown = '';
     const out = await streamChat([
       { role:'system', content: sumPrompt(s) + glossaryText() },
-      { role:'user', content: note + material }],
+      { role:'user', content: slidesText(s, 25000) + note + '【课堂逐字稿】\n' + material }],
       (d, f) => { shown = f; if (!show._raf){ show._raf = requestAnimationFrame(() => { show._raf = 0; show('正在生成笔记…', shown); }); } },
       { temperature:0.3, max_tokens:8000, timeout:180000 });
     if (!out.trim()) throw new Error('没有返回内容');
@@ -1799,7 +1934,7 @@ async function askQA(){
   qaBusy = true; $('qaInput').value = ''; autoGrow();
   const item = { q, a: '', t: Date.now() }; s.qa.push(item); markDirty(s); renderQA(s);
   const idx = s.qa.length - 1;
-  const ctx = (s.summary ? '【已整理的笔记】\n' + s.summary + '\n\n' : '') + '【逐字稿】\n' + transcript(s, s.summary ? 30000 : 50000);
+  const ctx = slidesText(s, 15000) + (s.summary ? '【已整理的笔记】\n' + s.summary + '\n\n' : '') + '【逐字稿】（标【同学】的是学生说的，不一定对，以老师为准）\n' + transcript(s, s.summary ? 30000 : 50000);
   const msgs = [{ role:'system', content:
     '你是耐心的助教，正在帮一名中国留学生复习。下面是这次' + (SCENES[s.scene] || SCENES.class).name + '内容（' + langName(s.lang) + '）的材料。' +
     '请用简体中文回答，清楚易懂；专业术语附原文。优先依据材料回答，并尽量指出对应的时间点；材料里没有的内容，可以用你的知识补充，但要说明“材料中没有提到”。回答用 Markdown，不要用表格。\n\n' + ctx }];
@@ -2124,6 +2259,7 @@ async function rebuildFromAudio(s, show){
   return sents.map((x, i) => ({ id: uid(), src: x.text, zh: zh[i], status: zh[i] ? 'done' : 'err', errMsg: zh[i] ? '' : '翻译失败，可在菜单里重试', t: x.t, au: x.au, conf: x.conf, rebuilt: true }));
 }
 $('playPill').onclick = () => stopPlay();
+$('mSlides').onclick = () => { const s = getS(viewId); closeMask('moreMask'); if (s) pickSlides(s); };
 $('mRebuild').onclick = async () => {
   const s = getS(viewId); closeMask('moreMask'); if (!s) return;
   if (recId === s.id){ toast('先停止记录'); return; }
