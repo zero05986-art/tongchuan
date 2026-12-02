@@ -317,6 +317,13 @@ svg.ic{width:18px;height:18px;flex:none;stroke:currentColor;fill:none;stroke-wid
 .sl-file button:hover{background:var(--accent-soft);color:var(--rec)}
 .sl-add{display:inline-flex;align-items:center;gap:5px;border-radius:9px;padding:6px 12px;font-size:13px;font-weight:600;color:var(--accent);background:var(--accent-soft)}
 .sl-add svg.ic,.sl-file svg.ic{width:14px;height:14px}
+
+.drop-ov{position:fixed;inset:0;z-index:60;display:none;align-items:center;justify-content:center;background:rgba(20,28,45,.35);-webkit-backdrop-filter:blur(3px);backdrop-filter:blur(3px);pointer-events:none}
+.drop-ov.show{display:flex}
+.drop-box{background:var(--card);border:2px dashed var(--accent);border-radius:20px;padding:34px 44px;text-align:center;box-shadow:var(--shadow);display:flex;flex-direction:column;align-items:center;gap:8px;max-width:86vw}
+.drop-box svg.ic{width:34px;height:34px;color:var(--accent)}
+.drop-box b{font-size:18px}
+.drop-box span{color:var(--muted);font-size:13px}
 </style>
 </head>
 <body>
@@ -1836,9 +1843,12 @@ async function pptxText(buf){
 function pickSlides(s){
   const inp = document.createElement('input'); inp.type = 'file'; inp.multiple = true;
   inp.accept = '.pdf,.pptx,application/pdf,application/vnd.openxmlformats-officedocument.presentationml.presentation';
-  inp.onchange = async () => {
+  inp.onchange = () => addSlideFiles(s, inp.files);
+  inp.click();
+}
+async function addSlideFiles(s, files){
     s.slides = s.slides || [];
-    for (const f of inp.files){
+    for (const f of files){
       try{
         toast('正在读取 ' + f.name + '…', 20000);
         const buf = await f.arrayBuffer();
@@ -1854,9 +1864,27 @@ function pickSlides(s){
       }catch(e){ toast('读取失败：' + e.message, 4000); }
     }
     markDirty(s); flushSave(); if (viewId === s.id && tab === 'sum') renderSummary(s);
-  };
-  inp.click();
 }
+// 把 PDF / PPT 直接拖进窗口，就加到当前这条记录的课件里
+(() => {
+  const ov = document.createElement('div'); ov.className = 'drop-ov'; ov.innerHTML = '<div class="drop-box">' + ic('doc') + '<b></b><span>支持 PDF、PPTX，可以一次拖好几个</span></div>';
+  document.body.appendChild(ov);
+  let depth = 0;
+  const hasFiles = e => e.dataTransfer && [...(e.dataTransfer.types || [])].includes('Files');
+  addEventListener('dragenter', e => { if (!hasFiles(e)) return; e.preventDefault(); depth++;
+    const s = getS(viewId); ov.querySelector('b').textContent = s ? '松手，把课件加到「' + s.title + '」' : '先在左边打开一条记录，再把课件拖进来';
+    ov.classList.add('show'); });
+  addEventListener('dragover', e => { if (hasFiles(e)){ e.preventDefault(); e.dataTransfer.dropEffect = getS(viewId) ? 'copy' : 'none'; } });
+  addEventListener('dragleave', e => { if (!hasFiles(e)) return; if (--depth <= 0){ depth = 0; ov.classList.remove('show'); } });
+  addEventListener('drop', e => {
+    if (!hasFiles(e)) return; e.preventDefault(); depth = 0; ov.classList.remove('show');
+    const s = getS(viewId); if (!s){ toast('先打开一条记录，再把课件拖进来'); return; }
+    const files = [...e.dataTransfer.files].filter(f => /\.(pdf|pptx?)$/i.test(f.name));
+    if (!files.length){ toast('只能拖 PDF 或 PPT 课件'); return; }
+    if (tab !== 'sum'){ tab = 'sum'; renderMain(); }
+    addSlideFiles(s, files);
+  });
+})();
 
 /* ---------- 区分说话的人：老师 / 同学 ----------
    声音：老师离麦克风近、音量稳定；同学一般在远处，音量小一截。
