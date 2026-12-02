@@ -529,6 +529,7 @@ svg.ic{width:18px;height:18px;flex:none;stroke:currentColor;fill:none;stroke-wid
     <button id="mRetry"><i data-ic="retry"></i>重试翻译失败的句子</button>
     <button id="mRebuild"><i data-ic="headphones"></i>用录音重新识别整节课</button>
     <button id="mSlides"><i data-ic="doc"></i>添加课件（PDF / PPT）</button>
+    <button id="mSpk"><i data-ic="chat"></i>区分老师和同学</button>
     <button id="mTrim"><i data-ic="scissors"></i>删掉多录的部分…</button>
     <hr>
     <button id="mWord"><i data-ic="doc"></i>导出 Word（笔记 + 原文 + 译文）</button>
@@ -1171,6 +1172,8 @@ function addFinal(text, sid, meta){
   lastFinal = text;
   const x = { id: uid(), src: text, zh: '', status: 'pending', t: Date.now() };
   if (meta){ if (meta.au && meta.au.length) x.au = meta.au.slice(); if (meta.conf != null) x.conf = meta.conf; }
+  // 这句来自“不是老师的声音”：先标成同学（生成笔记时还会结合内容再判断一次）
+  if (x.au && x.au.length && x.au.every(id => wOther.has(id))) x.spk = 'S';
   s.segments.push(x); markDirty(s);
   renderSeg(x, s); translate(x, s); scrollEnd();
   if (viewId === s.id) renderHeader();
@@ -1270,7 +1273,7 @@ try{ navigator.mediaDevices && navigator.mediaDevices.addEventListener && naviga
   if (tr && (tr.readyState === 'ended' || isPhoneMic(tr.label)) && recId){ const id = recId; toast('麦克风变了，正在换回电脑麦克风…', 2500); stopRec(); setTimeout(() => startRec4(id), 600); }
 }); }catch(e){}
 function startWhisper(sid){
-  wSid = sid; wCarry = ''; wCtx = ''; wLoud = [];
+  wSid = sid; wCarry = ''; wCtx = ''; wLoud = []; wTRef = []; wOther = new Set(); wLastQ = 0;
   try{ wAc = new (window.AudioContext || window.webkitAudioContext)(); wAc.resume && wAc.resume(); }catch(e){}
   openMic().then(stream => {
     if (!wantRun || recId !== sid){ stream.getTracks().forEach(t => t.stop()); return; }
@@ -1354,7 +1357,8 @@ function wavOf(chunks){
 const HALLU = /thank you for watching|thanks for watching|please subscribe|like and subscribe|subtitles by|ご視聴ありがとうございました|チャンネル登録/i;
 // 识别结果先拼成完整句子再翻译：没说完的半句（结尾没有句号/问号）先挂在字幕区，等下一段接上再一起翻
 let wCarry = '', wCtx = '', wCarryTimer = null, wCarryAu = [], wCarryConf = 0;
-let wLoud = [];   // 最近确实识别出老师讲话的那些录音段的音量，用来判断“现在是不是根本没人在讲”
+let wLoud = [];
+let wTRef = [], wOther = new Set(), wLastQ = 0;   // 老师的声音样本、判断为别人声音的录音段、老师上一次提问的时间   // 最近确实识别出老师讲话的那些录音段的音量，用来判断“现在是不是根本没人在讲”
 const SENT_END = /[.!?。！？…]["'”’)]?$/;
 function wEmit(text, sid, au, conf){ wCtx = (wCtx + ' ' + text).slice(-300); addFinal(text, sid, { au, conf }); }
 // 两段交界处偶尔会重复几个词，去掉重复的开头
@@ -1389,16 +1393,34 @@ function flushWhisper(frames, force){
   const sp = frames.reduce((t, f) => t + (f.sp ? f.y.length / 16 : 0), 0);   // 其中“像在说话”的时长（毫秒）
   if (sp < 400 && !force) return;
   const pcm = frames.map(f => f.y);
+  // 声音指纹：用来区分老师和同学，也用来判断“小声的这段到底是不是有人在说话”
+  let all = 0; pcm.forEach(c => all += c.length);
+  const flat = new Float32Array(all); { let o = 0; pcm.forEach(c => { flat.set(c, o); o += c.length; }); }
+  let vf = null; try{ vf = VF.feat(flat); }catch(e){}
+  const voicedRatio = vf ? vf.n / Math.max(1, Math.floor((all - 512) / 256)) : 0;
   // 把这段录音存下来（课后可以导出录音，也能在“校对”时重新听）
   const ck = { id: uid(), conf: null };
-  DB.audPut({ k: sid + '|' + ck.id, sid, id: ck.id, t: Date.now(), mu: muEncode(pcm) });
+  ck.vf = vf && vf.v;
+  DB.audPut({ k: sid + '|' + ck.id, sid, id: ck.id, t: Date.now(), mu: muEncode(pcm), vf: ck.vf });
   // 音量比老师平时讲课小一大截（安静做题、远处窃窃私语）：不送去识别。
   // 否则 Whisper 会对着“几乎没声音”编出整句话（例如 “M. Q. What is the most important thing in your life?”）
   let sq = 0, n = 0; pcm.forEach(c => { for (let i = 0; i < c.length; i += 2){ sq += c[i] * c[i]; n++; } });
   ck.rms = Math.sqrt(sq / Math.max(1, n));
   if (wLoud.length >= 5 && !force){
     const med = wLoud.slice().sort((a, b) => a - b)[wLoud.length >> 1];
-    if (ck.rms < med * 0.5){ if (recId === sid && !(wSeg && wSeg.some(f => f.sp))) setInterim(wCarry ? wCarry + ' …' : '🎙 正在听…'); return; }
+    if (ck.rms < med * 0.5){
+      // 声音小，不能直接丢——先听听是谁：
+      //  · 声音跟老师一样（老师只是说话轻了）→ 照样识别
+      //  · 明显是另一个人、确实在说话，而且老师刚问过问题 → 多半是同学在回答，也识别，并标成“同学”
+      //  · 其他（噪音、远处闲聊）→ 跳过，免得编出句子
+      let pass = false;
+      if (vf && vf.v && wTRef.length >= 15){
+        const sc = VF.score(wTRef.concat([vf.v])), d = sc[sc.length - 1];
+        if (d != null && d <= 1.8 && voicedRatio >= 0.3) pass = true;
+        else if (d != null && d >= 3 && voicedRatio >= 0.42 && Date.now() - wLastQ < 90000){ pass = true; ck.other = true; wOther.add(ck.id); }
+      }
+      if (!pass){ if (recId === sid && !(wSeg && wSeg.some(f => f.sp))) setInterim(wCarry ? wCarry + ' …' : '🎙 正在听…'); return; }
+    }
   }
   const wav = wavOf(pcm); wPending++;
   if (recId === sid && !(wSeg && wSeg.some(f => f.sp))) setInterim((wCarry ? wCarry + ' ' : '') + '⏳');
@@ -1416,7 +1438,11 @@ function flushWhisper(frames, force){
     wPending--;
     text = (text || '').trim();
     if (text && !HALLU.test(text) && !/^(you|thank you|thanks|bye|okay|ok|so|um|uh)[.!?]?$/i.test(text) && text.replace(/[\s.,!?。、]/g, '').length >= 2){
-      if (ck.conf != null && ck.conf > -0.6){ wLoud.push(ck.rms); if (wLoud.length > 40) wLoud.shift(); }
+      if (ck.conf != null && ck.conf > -0.6 && !ck.other){
+        const med = wLoud.length >= 5 ? wLoud.slice().sort((a, b) => a - b)[wLoud.length >> 1] : 0;
+        if (ck.rms >= med * 0.5){ wLoud.push(ck.rms); if (wLoud.length > 40) wLoud.shift(); if (ck.vf){ wTRef.push(ck.vf); if (wTRef.length > 80) wTRef.shift(); } }
+        if (/\?\s*$/.test(text)) wLastQ = Date.now();
+      }
       wTake(text, sid, force, ck);
     }
     else if (force && wCarry){ wTake('', sid, true); }
@@ -1684,6 +1710,75 @@ function renderSummary(s){
   $('btnSumShare').onclick = () => exportWord(s, true);
   $('btnSumRe').onclick = async () => { if (await confirmBox('校对并重新生成笔记？', '会再检查一遍可疑的句子（重新听录音、重新翻译），然后覆盖当前这份笔记。', '开始')) generateSummary(s); };
 }
+/* ================= 声纹：按“是谁的声音”区分，而不是按音量 =================
+   每段录音算一个“声音指纹”：音色（MFCC，去掉跟音量有关的第 0 维）+ 音高（基频）。
+   一节课里说话最多的是老师，所以“大多数录音段聚在一起的那个声音”就是老师；
+   离这个声音很远的段落，就是别人（同学）在说话。整个过程跟音量大小无关。 */
+const VF = (() => {
+  const N = 512, H = 256, SR = 16000, NM = 26, NC = 13;
+  const win = new Float32Array(N); for (let i = 0; i < N; i++) win[i] = 0.5 - 0.5 * Math.cos(2 * Math.PI * i / (N - 1));
+  const mel = f => 2595 * Math.log10(1 + f / 700), imel = m => 700 * (Math.pow(10, m / 2595) - 1);
+  const lo = mel(80), hi = mel(5000), pts = []; for (let i = 0; i < NM + 2; i++) pts.push(Math.floor((N + 1) * imel(lo + (hi - lo) * i / (NM + 1)) / SR));
+  const fb = []; for (let m = 1; m <= NM; m++){ const w = new Float32Array(N / 2 + 1); for (let k = pts[m - 1]; k < pts[m]; k++) w[k] = (k - pts[m - 1]) / Math.max(1, pts[m] - pts[m - 1]); for (let k = pts[m]; k < pts[m + 1]; k++) w[k] = (pts[m + 1] - k) / Math.max(1, pts[m + 1] - pts[m]); fb.push(w); }
+  const dct = []; for (let c = 0; c < NC; c++){ const r = new Float32Array(NM); for (let m = 0; m < NM; m++) r[m] = Math.cos(Math.PI * c * (m + 0.5) / NM); dct.push(r); }
+  const re = new Float32Array(N), im = new Float32Array(N);
+  const rev = new Uint16Array(N); for (let i = 0, j = 0; i < N; i++){ rev[i] = j; let b = N >> 1; while (j & b){ j ^= b; b >>= 1; } j |= b; }
+  function fft(){
+    for (let i = 0; i < N; i++){ const j = rev[i]; if (j > i){ let t = re[i]; re[i] = re[j]; re[j] = t; t = im[i]; im[i] = im[j]; im[j] = t; } }
+    for (let s = 2; s <= N; s <<= 1){ const a = -2 * Math.PI / s, wr0 = Math.cos(a), wi0 = Math.sin(a);
+      for (let k = 0; k < N; k += s){ let wr = 1, wi = 0; for (let j = 0; j < s / 2; j++){ const u = k + j, v = u + s / 2, tr = re[v] * wr - im[v] * wi, ti = re[v] * wi + im[v] * wr; re[v] = re[u] - tr; im[v] = im[u] - ti; re[u] += tr; im[u] += ti; const t = wr * wr0 - wi * wi0; wi = wr * wi0 + wi * wr0; wr = t; } } }
+  }
+  // 返回 { v: 特征向量, n: 有效（有人声）的帧数 }
+  function feat(x){
+    const nF = Math.floor((x.length - N) / H); if (nF < 10) return null;
+    const en = new Float32Array(nF); for (let f = 0; f < nF; f++){ let e = 0; for (let i = 0; i < N; i++){ const v = x[f * H + i]; e += v * v; } en[f] = e; }
+    const srt = Array.from(en).sort((a, b) => a - b), thr = srt[Math.floor(nF * 0.9)] * 0.08;
+    const cs = [], f0s = [];
+    for (let f = 0; f < nF; f++){
+      if (en[f] < thr || en[f] <= 0) continue;
+      const o = f * H;
+      // 音高：自相关，70–400 Hz
+      let best = 0, lag = 0; const e0 = en[f];
+      for (let L = 40; L <= 228; L++){ let s = 0; for (let i = 0; i + L < N; i++) s += x[o + i] * x[o + i + L]; s /= e0; if (s > best){ best = s; lag = L; } }
+      if (best < 0.35) continue;      // 不是浊音（噪音、清辅音）就跳过
+      f0s.push(Math.log(SR / lag));
+      for (let i = 0; i < N; i++){ re[i] = x[o + i] * win[i]; im[i] = 0; }
+      fft();
+      const lm = new Float32Array(NM);
+      for (let m = 0; m < NM; m++){ let s = 0; const w = fb[m]; for (let k = 0; k <= N / 2; k++) if (w[k]) s += w[k] * (re[k] * re[k] + im[k] * im[k]); lm[m] = Math.log(s + 1e-10); }
+      const c = new Float32Array(NC); for (let k = 0; k < NC; k++){ let s = 0; for (let m = 0; m < NM; m++) s += dct[k][m] * lm[m]; c[k] = s; }
+      cs.push(c);
+    }
+    if (cs.length < 8) return { v: null, n: cs.length };
+    const v = [];
+    for (let k = 1; k < NC; k++){ let m = 0; cs.forEach(c => m += c[k]); m /= cs.length; let sd = 0; cs.forEach(c => sd += (c[k] - m) ** 2); v.push(m); v.push(Math.sqrt(sd / cs.length) * 0.5); }
+    f0s.sort((a, b) => a - b);
+    v.push(f0s[f0s.length >> 1]);
+    return { v, n: cs.length };
+  }
+  // 找出“老师的声音”：大多数段落聚在一起的那个中心；返回每段离老师声音有多远（≈1 是老师的正常波动，越大越不像）
+  function score(vecs){
+    const ok = vecs.filter(Boolean); if (ok.length < 12) return vecs.map(() => null);
+    const D = ok[0].length, mu = new Array(D).fill(0), sd = new Array(D).fill(0);
+    ok.forEach(v => v.forEach((x, i) => mu[i] += x)); mu.forEach((x, i) => mu[i] = x / ok.length);
+    ok.forEach(v => v.forEach((x, i) => sd[i] += (x - mu[i]) ** 2)); sd.forEach((x, i) => sd[i] = Math.sqrt(x / ok.length) || 1);
+    const W = new Array(D).fill(1); W[D - 1] = 2;     // 音高最能区分人（但老师提问时语调也会升高，所以别给太大权重）
+    const z = ok.map(v => v.map((x, i) => (x - mu[i]) / sd[i] * W[i]));
+    const dist = (a, c) => { let s = 0; for (let i = 0; i < D; i++) s += (a[i] - c[i]) ** 2; return Math.sqrt(s); };
+    let c = new Array(D).fill(0).map((_, i) => { const col = z.map(v => v[i]).sort((a, b) => a - b); return col[col.length >> 1]; });
+    let core = [];
+    for (let it = 0; it < 6; it++){
+      const ds = z.map(v => dist(v, c)), ord = ds.map((d, i) => [d, i]).sort((a, b) => a[0] - b[0]);
+      core = ord.slice(0, Math.ceil(z.length * 0.6)).map(p => p[1]);
+      c = new Array(D).fill(0); core.forEach(i => z[i].forEach((x, k) => c[k] += x / core.length));
+    }
+    const cd = core.map(i => dist(z[i], c)).sort((a, b) => a - b), spread = cd[Math.floor(cd.length * 0.5)] || 1;
+    let j = 0;
+    return vecs.map(v => v ? dist(z[j++], c) / spread : null);
+  }
+  return { feat, score };
+})();
+
 /* ---------- 课件：读出 PDF / PPT 里的文字 ---------- */
 function slidesText(s, max){
   if (!s.slides || !s.slides.length) return '';
@@ -1767,24 +1862,35 @@ function pickSlides(s){
    声音：老师离麦克风近、音量稳定；同学一般在远处，音量小一截。
    内容：老师提问后紧跟的简短回答、“I think…”，之后老师说 “Good / Not quite”。两者结合交给 AI 判断。 */
 async function labelSpeakers(s, show){
-  const segs = s.segments; if (segs.length < 4) return;
-  show('区分老师和同学说的话…');
-  const aud = await DB.audList(s.id), rmsOf = new Map();
-  aud.forEach(a => { const u = new Uint8Array(a.mu); let q = 0, n = 0; for (let i = 0; i < u.length; i += 6){ const v = (Math.pow(256, (u[i] & 0x7f) / 127) - 1) / 255; q += v * v; n++; } rmsOf.set(a.id, Math.sqrt(q / Math.max(1, n))); });
-  const vols = segs.map(x => { const r = (x.au || []).map(id => rmsOf.get(id)).filter(v => v != null); return r.length ? r.reduce((a, b) => a + b, 0) / r.length : null; });
-  const known = vols.filter(v => v != null).sort((a, b) => a - b), ref = known.length ? known[Math.floor(known.length * 0.6)] : null;
+  const segs = s.segments; if (segs.length < 4) return 0;
+  show('区分老师和同学：分析每段录音的声音…');
+  const aud = await DB.audList(s.id), vecOf = new Map();
+  for (let i = 0; i < aud.length; i++){
+    const a = aud[i];
+    let v = a.vf;
+    if (!v){ try{ const r = VF.feat(muDec(a.mu)); v = r && r.v; }catch(e){} }
+    if (v) vecOf.set(a.id, { v, len: a.mu.byteLength });
+    if (i % 40 === 39){ show('区分老师和同学：分析声音 ' + (i + 1) + ' / ' + aud.length + '…'); await new Promise(r => setTimeout(r, 0)); }
+  }
+  const ids = [...vecOf.keys()], sc = VF.score(ids.map(id => vecOf.get(id).v)), scOf = new Map(ids.map((id, i) => [id, sc[i]]));
+  // 每句话的“声音差异”：它所在录音段的加权平均
+  const voice = segs.map(x => { let a = 0, w = 0; (x.au || []).forEach(id => { const v = scOf.get(id); if (v != null){ const l = vecOf.get(id).len; a += v * l; w += l; } }); return w ? a / w : null; });
   const B = 80, stu = new Set();
   for (let i = 0; i < segs.length; i += B){
-    show('区分老师和同学说的话：第 ' + (i + 1) + '–' + Math.min(segs.length, i + B) + ' 句…');
-    const lines = segs.slice(i, i + B).map((x, k) => (i + k + 1) + ' | ' + (ref && vols[i + k] != null ? (vols[i + k] / ref).toFixed(1) : '?') + ' | ' + x.src).join('\n');
+    show('区分老师和同学：第 ' + (i + 1) + '–' + Math.min(segs.length, i + B) + ' 句…');
+    const tag = v => v == null ? '?' : v < 2.2 ? '像老师' : v < 4 ? '不确定' : '不像老师';
+    const lines = segs.slice(i, i + B).map((x, k) => (i + k + 1) + ' | ' + tag(voice[i + k]) + ' | ' + x.src).join('\n');
     try{
-      const r = await streamChat([{ role:'system', content:'下面是一节大学课（' + (s.topic || '') + '）的语音识别稿，每行：编号 | 相对音量 | 原文。老师讲课的音量大约是 1.0；坐在远处的同学说话通常更小声（大约 0.4–0.7），但老师走动时音量也会变小，所以音量只作参考，主要看内容：老师提问后紧接着的简短回答、学生的提问、“I think / maybe / is it…”这种不确定的回答、之后老师说“Good / Exactly / Not quite / Anyone else?”。大部分行都是老师说的，拿不准就算老师。只返回 JSON：{"s":[学生说的行的编号,...]}。' },
+      const r = await streamChat([{ role:'system', content:'下面是一节大学课（' + (s.topic || '') + '）的语音识别稿，每行：编号 | 声音 | 原文。“声音”是按音色和音高跟老师比对的结果（跟音量无关）：像老师 / 不确定 / 不像老师。声音只是参考——老师提问、语调升高时也可能显示“不确定”，同学坐得离麦克风近时也可能“像老师”。\n请主要看内容，判断哪些行是学生说的：\n- 老师说的：讲解、向全班提问（Who…? What do you think? Any comments?）、追问（Can you tell me more…）、点评（Good point / Exactly / Not quite）、布置任务。\n- 学生说的：回答老师刚提的问题、发表个人看法（I think… / maybe… / from the perspective of…）、向老师提问。\n大部分行是老师说的，拿不准就算老师。只返回 JSON：{"s":[学生说的行的编号,...]}。' },
         { role:'user', content: lines }], null, { temperature:0.1, max_tokens:500, timeout:60000 });
       const j = jsonFrom(r); (j && j.s || []).forEach(n => { if (n >= i + 1 && n <= i + B) stu.add(n - 1); });
     }catch(e){}
   }
-  segs.forEach((x, i) => { const v = stu.has(i) ? 'S' : undefined; if (x.spk !== v){ if (v) x.spk = v; else delete x.spk; renderSeg(x, s); } });
+  let n = 0;
+  segs.forEach((x, i) => { const v = stu.has(i) ? 'S' : undefined; if (v) n++; if (x.spk !== v){ if (v) x.spk = v; else delete x.spk; renderSeg(x, s); } });
+  s.spkAt = Date.now();
   markDirty(s);
+  return n;
 }
 
 /* ---------- 校对：把可疑的句子重新听一遍、重新翻译，再写笔记 ---------- */
@@ -2260,6 +2366,14 @@ async function rebuildFromAudio(s, show){
 }
 $('playPill').onclick = () => stopPlay();
 $('mSlides').onclick = () => { const s = getS(viewId); closeMask('moreMask'); if (s) pickSlides(s); };
+$('mSpk').onclick = async () => {
+  const s = getS(viewId); closeMask('moreMask'); if (!s) return;
+  if (recId === s.id){ toast('先停止记录'); return; }
+  if (!settings.apiKey.trim()){ toast('先在设置里填好 API Key'); return; }
+  if (!(await DB.audList(s.id)).length){ toast('这条记录没有保存录音，没法按声音区分'); return; }
+  try{ const n = await labelSpeakers(s, t => toast(t, 60000)); flushSave(); toast(n ? '找到 ' + n + ' 句同学说的话，已经标出来了' : '没找到同学说的话，都是老师在讲', 4000); }
+  catch(e){ toast('没完成：' + friendlyErr(e), 4000); }
+};
 $('mRebuild').onclick = async () => {
   const s = getS(viewId); closeMask('moreMask'); if (!s) return;
   if (recId === s.id){ toast('先停止记录'); return; }
