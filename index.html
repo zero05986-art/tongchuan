@@ -932,7 +932,10 @@ function renderSeg(x, s){
     el.innerHTML = '<div class="tm"><span class="tt"></span><button class="play" aria-label="从这句开始听录音" title="从这句开始听录音">' + ic('play') + '</button></div><div><div class="src"></div><div class="zh"></div></div>';
     el.querySelector('.zh').onclick = () => { if (x.status === 'err') translate(x, s); };
     el.querySelector('.play').onclick = e => { e.stopPropagation(); if (player.segId === x.id) stopPlay(); else playFrom(s, x.id); };
-    $('segList').appendChild(el); segNodes.set(x.id, el);
+    // 按时间顺序插到正确的位置（“回听整理”替换句子时，新句子不一定在最后）
+    const arr = s.segments, i = arr.indexOf(x); let before = null;
+    for (let k = i + 1; k < arr.length && i >= 0; k++){ const n = segNodes.get(arr[k].id); if (n){ before = n; break; } }
+    $('segList').insertBefore(el, before); segNodes.set(x.id, el);
     $('subsEmpty').style.display = 'none';
   }
   el.querySelector('.tm .tt').textContent = hm(x.t);
@@ -946,6 +949,110 @@ function renderSeg(x, s){
   zh.className = 'zh' + (x.status === 'pending' && !x.zh ? ' pending' : '') + (x.status === 'err' ? ' err' : '');
   zh.textContent = x.status === 'err' ? '⚠ ' + (x.errMsg || '翻译失败') + ' · 点这里重试' : (x.zh || '翻译中…');
 }
+/* ================= 回听整理：边上课边把刚才的半分钟重新听一遍 =================
+   边听边出字时，录音被切成 5–18 秒的小段，长句会被拦腰切断、个别段还会因为网络或太小声被漏掉。
+   这里把最近约 25 秒的录音拼起来，用完整版 Whisper 重新识别，按完整的句子替换掉刚才那几行。
+   没说完的半句不急着替换，留到下一段一起听。 */
+const wRB = { on: false, sid: null, buf: [], carry: [], queue: [], busy: false };
+function rbAdd(sid, id, pcm, voiced){
+  if (!wRB.on || sid !== wRB.sid) return;
+  const t = Date.now(), dur = pcm.length / 16000, start = t - dur * 1000;
+  const last = wRB.buf[wRB.buf.length - 1];
+  if (last && start - last.t > 8000) rbClose(false);          // 中间停了很久：前面那段先整理
+  if (voiced < 0.2 && !wRB.buf.length) return;                 // 开头是纯噪音就不要了
+  wRB.buf.push({ id, t, start, dur, pcm });
+  if (wRB.buf.reduce((a, c) => a + c.dur, 0) >= 25) rbClose(true);
+}
+function rbClose(more){
+  if (!wRB.buf.length) return;
+  wRB.queue.push({ sid: wRB.sid, chunks: wRB.carry.concat(wRB.buf), more });
+  wRB.buf = []; wRB.carry = [];
+  // 稍等几秒再处理：让边听边出的那几行先显示出来
+  setTimeout(rbPump, 4000);
+}
+async function rbPump(){
+  if (wRB.busy || !wRB.queue.length) return;
+  wRB.busy = true;
+  try{ while (wRB.queue.length) await rbProcess(wRB.queue.shift()); }
+  finally{ wRB.busy = false; }
+}
+async function rbFinish(sid){
+  if (!wRB.on || sid !== wRB.sid) return;
+  rbClose(false);
+  for (let i = 0; i < 120 && (wRB.busy || wRB.queue.length); i++) await new Promise(r => setTimeout(r, 1000));
+  await rbPump();
+}
+async function rbProcess(job){
+  const s = getS(job.sid); if (!s) return;
+  const ch = job.chunks; if (!ch.length) return;
+  const offs = []; let o = 0; ch.forEach(c => { offs.push(o); o += c.dur; });
+  let j = null;
+  const wav = wavOf(ch.map(c => c.pcm));
+  for (let a = 0; a < 4 && !j; a++){
+    const fd = new FormData();
+    fd.append('file', new Blob([wav], { type:'audio/wav' }), 'a.wav'); fd.append('model', 'whisper-large-v3');
+    fd.append('language', (s.lang || 'en').slice(0, 2)); fd.append('temperature', '0'); fd.append('response_format', 'verbose_json');
+    const hint = asrHint(s, (settings.glossary || '').split('\n').map(l => l.split('=')[0].trim()).filter(Boolean).join(', '));
+    if (hint) fd.append('prompt', hint);
+    try{
+      const r = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', { method:'POST', headers:{ Authorization:'Bearer ' + settings.asrKey.trim() }, body: fd });
+      if (r.status === 429){ await new Promise(r2 => setTimeout(r2, 8000 * (a + 1))); continue; }
+      if (!r.ok){ await new Promise(r2 => setTimeout(r2, 2000)); continue; }
+      j = await r.json();
+    }catch(e){ await new Promise(r2 => setTimeout(r2, 2000)); }
+  }
+  if (!j || !Array.isArray(j.segments)){ if (job.more) wRB.carry = []; return; }   // 这段整理不了就保留边听边出的结果
+  // 每个小段属于哪几段录音、从几点开始
+  const idx = sec => { let k = 0; while (k + 1 < offs.length && offs[k + 1] <= sec) k++; return k; };
+  const segs = j.segments.filter(g => !(g.no_speech_prob > 0.6 && g.avg_logprob < -0.8) && !(g.compression_ratio > 2.4) && g.avg_logprob > -1.1 && !HALLU.test(g.text))
+    .map(g => { const st = +g.start || 0, en = +g.end || st, a = idx(st), b = idx(Math.max(st, en - 0.05)); return { text: g.text.trim(), conf: g.avg_logprob, t: ch[a].start + (st - offs[a]) * 1000, k0: a, k1: b }; })
+    .filter(g => g.text && !(g.conf < -0.9 && g.text.split(/\s+/).length <= 5) && !/^\s*([A-Z]\.\s*){2,}/.test(g.text));
+  // 拼成完整的句子
+  const sents = []; let cur = null;
+  const words = t => t.split(/\s+/).filter(Boolean).length;
+  for (const g of segs){
+    for (const p of g.text.split(/(?<=[.!?])\s+(?=["'“(]?[A-Z0-9])/)){
+      if (!p.trim()) continue;
+      if (!cur) cur = { text: '', t: g.t, k0: g.k0, k1: g.k1, conf: 0 };
+      cur.text += (cur.text ? ' ' : '') + p.trim(); cur.k1 = Math.max(cur.k1, g.k1); cur.conf = Math.min(cur.conf, g.conf);
+      if ((SENT_END.test(cur.text) && words(cur.text) >= 4) || words(cur.text) >= 50){ sents.push(cur); cur = null; }
+    }
+  }
+  // 最后没说完的半句：后面还有录音，就留到下一段一起听
+  let cut = ch.length;
+  if (cur){ if (job.more){ cut = cur.k0; wRB.carry = ch.slice(cut); if (wRB.carry.length > 3){ wRB.carry = []; cut = ch.length; sents.push(cur); } } else sents.push(cur); }
+  if (job.more && !cur) wRB.carry = [];
+  if (cut === 0 && job.more) return;                            // 整段都还没说完，等下一段
+  const done = new Set(ch.slice(0, cut).map(c => c.id));
+  const keep = sents.filter(x => x.k0 < cut);
+  // 找出这些录音段对应的“边听边出”的行，换成整理后的句子
+  const arr = s.segments;
+  const old = arr.filter(x => !x.rebuilt && x.au && x.au.length && x.au.every(id => done.has(id) || wRB.doneIds && wRB.doneIds.has(id)));
+  const covered = arr.filter(x => x.au && x.au.some(id => done.has(id)));
+  if (!keep.length && !old.length) return;
+  // 整理后反而少了很多字：多半是这次没听好，保留原来的
+  const oldWords = old.reduce((a, x) => a + words(x.src), 0), newWords = keep.reduce((a, x) => a + words(x.text), 0);
+  if (old.length && newWords < oldWords * 0.5) return;
+  wRB.doneIds = wRB.doneIds || new Set(); done.forEach(id => wRB.doneIds.add(id));
+  const oldZh = new Map(old.map(x => [x.src.toLowerCase().replace(/\W+/g, ''), x]));
+  let pos = old.length ? arr.indexOf(old[0]) : arr.findIndex(x => x.t > (keep[0] ? keep[0].t : 0));
+  if (pos < 0) pos = arr.length;
+  old.forEach(x => { const n = segNodes.get(x.id); if (n){ if (player.segId === x.id) stopPlay(); n.remove(); segNodes.delete(x.id); } });
+  s.segments = arr.filter(x => !old.includes(x));
+  pos = Math.min(pos, s.segments.length);
+  const fresh = keep.map(x => {
+    const au = ch.slice(x.k0, Math.min(cut, x.k1 + 1)).map(c => c.id);
+    const same = oldZh.get(x.text.toLowerCase().replace(/\W+/g, ''));
+    const y = { id: uid(), src: x.text, zh: same ? same.zh : '', status: same && same.status === 'done' ? 'done' : 'pending', t: Math.round(x.t), au, conf: x.conf, rebuilt: true };
+    if (au.length && au.every(id => wOther.has(id))) y.spk = 'S';
+    return y;
+  });
+  s.segments.splice(pos, 0, ...fresh);
+  fresh.forEach(y => { renderSeg(y, s); if (y.status !== 'done') translate(y, s); });
+  markDirty(s);
+  void covered;
+}
+
 /* ================= 点一句就能听这句的录音 ================= */
 const player = { ctx: null, tok: 0, src: null, segId: null, sid: null };
 function markPlaying(id){
@@ -1280,6 +1387,8 @@ try{ navigator.mediaDevices && navigator.mediaDevices.addEventListener && naviga
   if (tr && (tr.readyState === 'ended' || isPhoneMic(tr.label)) && recId){ const id = recId; toast('麦克风变了，正在换回电脑麦克风…', 2500); stopRec(); setTimeout(() => startRec4(id), 600); }
 }); }catch(e){}
 function startWhisper(sid){
+  wRB.on = !!(getS(sid) && getS(sid).scene === 'class' && settings.asrEngine === 'groq' && settings.rollingFix !== false);
+  wRB.sid = sid; wRB.buf = []; wRB.carry = []; wRB.doneIds = new Set();
   wSid = sid; wCarry = ''; wCtx = ''; wLoud = []; wTRef = []; wOther = new Set(); wLastQ = 0;
   try{ wAc = new (window.AudioContext || window.webkitAudioContext)(); wAc.resume && wAc.resume(); }catch(e){}
   openMic().then(stream => {
@@ -1330,6 +1439,7 @@ function startWhisper(sid){
 function stopWhisper(){
   if (wSeg && wSeg.some(f => f.sp)){ const d = wSeg; flushWhisper(d, true); }
   else if (wCarry){ wChain = wChain.then(() => { if (wCarry){ addFinal(wCarry, wSid, { au: wCarryAu, conf: wCarryConf }); wCarry = ''; wCarryAu = []; } }); }
+  const rsid = wSid; wChain = wChain.then(() => rbFinish(rsid));
   wSeg = null;
   try{ wProc && wProc.disconnect(); wSrc && wSrc.disconnect(); }catch(e){}
   try{ wMic && wMic.getTracks().forEach(t => t.stop()); }catch(e){}
@@ -1408,6 +1518,7 @@ function flushWhisper(frames, force){
   // 把这段录音存下来（课后可以导出录音，也能在“校对”时重新听）
   const ck = { id: uid(), conf: null };
   ck.vf = vf && vf.v;
+  if (s.scene === 'class') rbAdd(sid, ck.id, flat, voicedRatio);
   DB.audPut({ k: sid + '|' + ck.id, sid, id: ck.id, t: Date.now(), mu: muEncode(pcm), vf: ck.vf });
   // 音量比老师平时讲课小一大截（安静做题、远处窃窃私语）：不送去识别。
   // 否则 Whisper 会对着“几乎没声音”编出整句话（例如 “M. Q. What is the most important thing in your life?”）
@@ -1423,7 +1534,7 @@ function flushWhisper(frames, force){
       let pass = false;
       if (vf && vf.v && wTRef.length >= 15){
         const sc = VF.score(wTRef.concat([vf.v])), d = sc[sc.length - 1];
-        if (d != null && d <= 1.8 && voicedRatio >= 0.3) pass = true;
+        if (d != null && d <= 3.5 && voicedRatio >= 0.3) pass = true;   // 老师走远了、或者提问时语调变了，声音差异也就到 3 左右
         else if (d != null && d >= 3 && voicedRatio >= 0.42 && Date.now() - wLastQ < 90000){ pass = true; ck.other = true; wOther.add(ck.id); }
       }
       if (!pass){ if (recId === sid && !(wSeg && wSeg.some(f => f.sp))) setInterim(wCarry ? wCarry + ' …' : '🎙 正在听…'); return; }
@@ -1480,7 +1591,9 @@ function asrHint(s, terms){
 async function groqTranscribe(wav, s, ck, extraPrompt){
   const fd = new FormData();
   fd.append('file', new Blob([wav], { type:'audio/wav' }), 'audio.wav');
-  fd.append('model', 'whisper-large-v3');   // 完整版比 turbo 更抗噪
+  // 边听边出字用 turbo（快，而且和下面“回听整理”用的完整版各算各的免费额度）；
+  // 几十秒后“回听整理”会用完整版把这段重新听一遍，替换成完整的句子
+  fd.append('model', settings.asrEngine === 'groq' && wRB.on ? 'whisper-large-v3-turbo' : 'whisper-large-v3');
   fd.append('language', (s.lang || 'en').slice(0, 2));
   fd.append('temperature', '0');
   fd.append('response_format', 'verbose_json');
