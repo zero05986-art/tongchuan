@@ -1005,8 +1005,8 @@ async function rbProcess(job){
   // 每个小段属于哪几段录音、从几点开始
   const idx = sec => { let k = 0; while (k + 1 < offs.length && offs[k + 1] <= sec) k++; return k; };
   const segs = j.segments.filter(g => !(g.no_speech_prob > 0.6 && g.avg_logprob < -0.8) && !(g.compression_ratio > 2.4) && g.avg_logprob > -1.1 && !HALLU.test(g.text))
-    .map(g => { const st = +g.start || 0, en = +g.end || st, a = idx(st), b = idx(Math.max(st, en - 0.05)); return { text: g.text.trim(), conf: g.avg_logprob, t: ch[a].start + (st - offs[a]) * 1000, k0: a, k1: b }; })
-    .filter(g => g.text && !(g.conf < -0.9 && g.text.split(/\s+/).length <= 5) && !/^\s*([A-Z]\.\s*){2,}/.test(g.text));
+    .map(g => { const st = +g.start || 0, en = +g.end || st, a = idx(st), b = idx(Math.max(st, en - 0.05)); return { text: cleanLetters(g.text), conf: g.avg_logprob, t: ch[a].start + (st - offs[a]) * 1000, k0: a, k1: b }; })
+    .filter(g => g.text && !(g.conf < -0.9 && g.text.split(/\s+/).length <= 5) && !!cleanLetters(g.text));
   // 拼成完整的句子
   const sents = []; let cur = null;
   const words = t => t.split(/\s+/).filter(Boolean).length;
@@ -1027,13 +1027,15 @@ async function rbProcess(job){
   const keep = sents.filter(x => x.k0 < cut);
   // 找出这些录音段对应的“边听边出”的行，换成整理后的句子
   const arr = s.segments;
-  const old = arr.filter(x => !x.rebuilt && x.au && x.au.length && x.au.every(id => done.has(id) || wRB.doneIds && wRB.doneIds.has(id)));
+  // 重听时 Whisper 偶尔会跳过某一小段：只替换“重听结果确实覆盖到”的那些行，没覆盖到的保留原样，免得把话弄丢
+  const coveredIds = new Set(); keep.forEach(x => ch.slice(x.k0, Math.min(cut, x.k1 + 1)).forEach(c => coveredIds.add(c.id)));
+  const old = arr.filter(x => !x.rebuilt && x.au && x.au.length && x.au.every(id => coveredIds.has(id) || (wRB.doneIds && wRB.doneIds.has(id) && !done.has(id))));
   const covered = arr.filter(x => x.au && x.au.some(id => done.has(id)));
   if (!keep.length && !old.length) return;
   // 整理后反而少了很多字：多半是这次没听好，保留原来的
   const oldWords = old.reduce((a, x) => a + words(x.src), 0), newWords = keep.reduce((a, x) => a + words(x.text), 0);
   if (old.length && newWords < oldWords * 0.5) return;
-  wRB.doneIds = wRB.doneIds || new Set(); done.forEach(id => wRB.doneIds.add(id));
+  wRB.doneIds = wRB.doneIds || new Set(); coveredIds.forEach(id => wRB.doneIds.add(id));
   const oldZh = new Map(old.map(x => [x.src.toLowerCase().replace(/\W+/g, ''), x]));
   let pos = old.length ? arr.indexOf(old[0]) : arr.findIndex(x => x.t > (keep[0] ? keep[0].t : 0));
   if (pos < 0) pos = arr.length;
@@ -1257,7 +1259,8 @@ function transMessages(x, s){
   const ctx = s.segments.slice(Math.max(0, i - 4), i).map(y => y.src).join(' ');
   let u = ctx ? '【前文，仅供理解，不要翻译】\n' + ctx + '\n\n' : '';
   u += '【请翻译这一句】\n' + x.src;
-  return [{ role:'system', content: transPrompt(s) }, { role:'user', content: u }];
+  const st = slideTerms(s);
+  return [{ role:'system', content: transPrompt(s) + (st ? '\n\n本节课件里的术语（原文听错时按这些来理解）：' + st.replace(/^Terms: /, '') : '') }, { role:'user', content: u }];
 }
 const MAX_CONC = 3; let running = 0; const queue = [];
 function translate(x, s){
@@ -1570,6 +1573,41 @@ function flushWhisper(frames, force){
     toast('识别失败：' + (/401/.test(e.message) ? 'Groq Key 不对' : /429/.test(e.message) ? '请求太频繁，几秒后自动恢复' : /Failed to fetch|Load failed/i.test(e.message) ? '连不上 Groq（检查网络）' : e.message), 3500);
   });
 }
+// 从课件里挑出专业词，交给 Whisper（认对术语）和翻译（用对译法）
+const STOP = new Set('the and for that this with from are was were have has had not but you your they them their there what which when where who will would can could should about into than then also more most such these those each other some any all our its may might must been being does did doing very just only over under between through during before after above below again further once here how why both few own same too out off per via use used using one two three four five first second third new how'.split(' '));
+function slideTerms(s){
+  if (!s || !s.slides || !s.slides.length) return '';
+  if (s._stCache && s._stCache.n === s.slides.length) return s._stCache.t;
+  const text = s.slides.map(f => f.text).join('\n').replace(/--- 第 \d+ 页 ---/g, ' ');
+  const cnt = new Map();
+  // 两三个词的术语（Robust Standard Errors、foreign direct investment）和单个专业词
+  (text.match(/\b[A-Za-z][A-Za-z-]{2,}(?:\s+[A-Za-z][A-Za-z-]{2,}){0,2}\b/g) || []).forEach(m => {
+    const ws = m.split(/\s+/);
+    for (let n = 1; n <= ws.length; n++) for (let i = 0; i + n <= ws.length; i++){
+      const g = ws.slice(i, i + n); if (STOP.has(g[0].toLowerCase()) || STOP.has(g[g.length - 1].toLowerCase())) continue;
+      const k = g.join(' '); if (k.length < 5) continue;
+      cnt.set(k, (cnt.get(k) || 0) + (n > 1 ? 2 : 1));
+    }
+  });
+  const terms = [...cnt.entries()].filter(([k, c]) => c >= 2 && !/^\d/.test(k)).sort((a, b) => b[1] - a[1]).map(([k]) => k);
+  const out = []; let len = 0;
+  for (const t of terms){
+    const tl = t.toLowerCase();
+    if (out.some(o => o.toLowerCase().includes(tl))) continue;
+    const j = out.findIndex(o => tl.includes(o.toLowerCase()));      // 更长的词组包含了已有的词：换成长的
+    if (j >= 0){ len += t.length - out[j].length; out[j] = t; continue; }
+    if (len + t.length > 260) break; out.push(t); len += t.length + 2;
+  }
+  const t = out.length ? 'Terms: ' + out.join(', ') : '';
+  s._stCache = { n: s.slides.length, t };
+  return t;
+}
+// 去掉开头被拆成字母念出来的“M. Q. / E.U.S.”之类（来自提示词的幻听）；整句都是这种就返回空
+function cleanLetters(t){
+  t = (t || '').replace(/^[\s.]*(?:(?:[A-Z]\.){1,6}(?:\s+|$)){2,}/, '').replace(/^[\s.]*(?:[A-Z]\.){3,}\s+(?=[A-Z])/, '');
+  if (/^(?:[\s.,]*(?:[A-Z]\.)+)+[\s.,]*$/.test(t)) return '';
+  return t.trim();
+}
 // 给 Whisper 的提示：课程名写得简单（qm、毕业论文）也能展开成英文关键词；提示里绝不放中文（否则英文课会被识别成中文）
 const COURSE_HINTS = [
   [/\bqm\b|quant|定量|计量|统计/i, 'Quantitative Methods: statistics, regression, econometrics, Stata, hypothesis testing'],
@@ -1583,10 +1621,13 @@ function asrHint(s, terms){
   const parts = [];
   COURSE_HINTS.forEach(([re, h]) => { if (re.test(topic)) parts.push(h); });
   const latin = cjkLang ? topic : topic.replace(/[^\x00-\x7F\u00C0-\u024F]+/g, ' ').replace(/\s+/g, ' ').trim();
-  if (latin && !parts.some(p => p.toLowerCase().includes(latin.toLowerCase()))) parts.unshift(latin);
+  // 课程代号（QM、PEIB 这种全大写缩写）绝不放进提示：Whisper 会把它拆成字母念出来，满屏 “M. Q. …”
+  const isCode = /^[A-Z0-9]{2,6}$/.test(latin);
+  if (latin && !isCode && !parts.some(p => p.toLowerCase().includes(latin.toLowerCase()))) parts.unshift(latin);
+  const st = slideTerms(s); if (st && !cjkLang) parts.push(st);
   if (terms) parts.push(cjkLang ? terms : terms.replace(/[^\x00-\x7F\u00C0-\u024F]+/g, ' '));
   if (!parts.length && !cjkLang) parts.push('A university lecture.');
-  return parts.join('. ').replace(/\s+/g, ' ').trim().slice(0, 300);
+  return parts.join('. ').replace(/\s+/g, ' ').trim().slice(0, 600);
 }
 async function groqTranscribe(wav, s, ck, extraPrompt){
   const fd = new FormData();
@@ -1614,7 +1655,7 @@ async function groqTranscribe(wav, s, ck, extraPrompt){
   const echo = g => {
     const t = norm(g.text), w = t.split(' ').filter(Boolean);
     if (!w.length) return true;
-    if (/^\s*([A-Z]\.\s*){2,}/.test(g.text)) return true;     // “M. Q. …” 这种把课程名拆成字母念出来的，都是编的
+    if (!cleanLetters(g.text)) return true;     // 整句都是 “M. Q.” 这种拆成字母念出来的，都是编的
     if (w.length > 7) return false;
     // 长句被切开时，后半截可能很短、把握也不高——这时候不能丢（正在接半句、或者这段录音里还有别的话）
     if (wCarry || j.segments.length > 1) return g.avg_logprob < -0.95 || recent.some(r => r === t);
@@ -1627,7 +1668,7 @@ async function groqTranscribe(wav, s, ck, extraPrompt){
   };
   const keep = j.segments.filter(g => !(g.no_speech_prob > 0.6 && g.avg_logprob < -0.8) && !(g.compression_ratio > 2.4) && g.avg_logprob > -1.2 && !echo(g));
   if (ck && keep.length) ck.conf = Math.min(...keep.map(g => g.avg_logprob));
-  let out = keep.map(g => g.text).join(' ').replace(/\s+/g, ' ').trim();
+  let out = cleanLetters(keep.map(g => cleanLetters(g.text)).join(' ').replace(/\s+/g, ' ').trim());
   // 英文课却识别出了中文（多半是旁边有人说中文或噪音），把中文部分去掉
   if (!isCJK(s.lang) && /[\u4e00-\u9fff\u3040-\u30ff]/.test(out)) out = out.replace(/[\u3000-\u303f\u4e00-\u9fff\u3040-\u30ff\uff00-\uffef]+/g, ' ').replace(/\s+/g, ' ').replace(/\s+([.,!?;:])/g, '$1').replace(/^[.,!?;:\s]+/, '').trim();
   return out;
@@ -2466,7 +2507,7 @@ async function rebuildFromAudio(s, show){
     }
     const absT = sec => { let t = w.start + sec * 1000; for (const [off, s0] of w.offs){ if (sec >= off) t = s0 + (sec - off) * 1000; } return t; };
     w.segs = (j && j.segments || []).filter(g => !(g.no_speech_prob > 0.6 && g.avg_logprob < -0.8) && !(g.compression_ratio > 2.4) && g.avg_logprob > -1.2)
-      .map(g => ({ text: g.text.trim(), t: absT(g.start), conf: g.avg_logprob }));
+      .map(g => ({ text: cleanLetters(g.text), t: absT(g.start), conf: g.avg_logprob })).filter(g => g.text);
     await sleep(3100);
   }
   const sents = splitSentences(wins).filter(x => !(x.conf < -0.95 && x.text.split(/\s+/).length <= 5));
@@ -2711,10 +2752,11 @@ if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.
       if (t !== (s.topic || '').trim()){ s.topic = t; ch = true; }
       if (tt !== (s.title || '').trim()){ s.title = tt; ch = true; }
     }
+    s.segments.forEach(x => { if (/^[\s.]*[A-Z]\./.test(x.src || '')){ const c = cleanLetters(x.src); if (c !== x.src){ x.src = c; if (x.zh) x.zh = x.zh.replace(/^\s*(?:[A-Z][.\s]*){2,}[，,：:、]?\s*/, ''); ch = true; } } });
     const n = s.segments.length;
-    s.segments = s.segments.filter(x => !/^\s*(🎙|⏳)\s*(\d+\s*秒|正在听|识别中)/.test(x.src || '') &&
+    s.segments = s.segments.filter(x => x.src && !/^\s*(🎙|⏳)\s*(\d+\s*秒|正在听|识别中)/.test(x.src || '') &&
       !(x.conf !== undefined && x.conf < -0.95 && !x.fixed && (x.src || '').split(/\s+/).filter(Boolean).length <= 7) &&
-      !(x.conf !== undefined && !x.fixed && /^\s*([A-Z]\.\s*){2,}/.test(x.src || '')));
+      true);
     if (s.segments.length !== n) ch = true;
     if (ch) await DB.put(s);
   }
