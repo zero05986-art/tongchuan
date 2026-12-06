@@ -929,7 +929,7 @@ function renderSeg(x, s){
   let el = segNodes.get(x.id);
   if (!el){
     el = document.createElement('div'); el.className = 'seg';
-    el.innerHTML = '<div class="tm"><span class="tt"></span><button class="play" aria-label="从这句开始听录音" title="从这句开始听录音">' + ic('play') + '</button></div><div><div class="src"></div><div class="zh"></div></div>';
+    el.innerHTML = '<div class="tm"><span class="tt"></span><button class="play" aria-label="听这句的录音" title="听这句的录音">' + ic('play') + '</button></div><div><div class="src"></div><div class="zh"></div></div>';
     el.querySelector('.zh').onclick = () => { if (x.status === 'err') translate(x, s); };
     el.querySelector('.play').onclick = e => { e.stopPropagation(); if (player.segId === x.id) stopPlay(); else playFrom(s, x.id); };
     // 按时间顺序插到正确的位置（“回听整理”替换句子时，新句子不一定在最后）
@@ -1005,7 +1005,7 @@ async function rbProcess(job){
   // 每个小段属于哪几段录音、从几点开始
   const idx = sec => { let k = 0; while (k + 1 < offs.length && offs[k + 1] <= sec) k++; return k; };
   const segs = j.segments.filter(g => !(g.no_speech_prob > 0.6 && g.avg_logprob < -0.8) && !(g.compression_ratio > 2.4) && g.avg_logprob > -1.1 && !HALLU.test(g.text))
-    .map(g => { const st = +g.start || 0, en = +g.end || st, a = idx(st), b = idx(Math.max(st, en - 0.05)); return { text: cleanLetters(g.text), conf: g.avg_logprob, t: ch[a].start + (st - offs[a]) * 1000, k0: a, k1: b }; })
+    .map(g => { const st = +g.start || 0, en = +g.end || st, a = idx(st), b = idx(Math.max(st, en - 0.05)); return { text: cleanLetters(g.text), conf: g.avg_logprob, t: ch[a].start + (st - offs[a]) * 1000, te: ch[b].start + (en - offs[b]) * 1000, k0: a, k1: b }; })
     .filter(g => g.text && !(g.conf < -0.9 && g.text.split(/\s+/).length <= 5) && !!cleanLetters(g.text));
   // 拼成完整的句子
   const sents = []; let cur = null;
@@ -1014,7 +1014,7 @@ async function rbProcess(job){
     for (const p of g.text.split(/(?<=[.!?])\s+(?=["'“(]?[A-Z0-9])/)){
       if (!p.trim()) continue;
       if (!cur) cur = { text: '', t: g.t, k0: g.k0, k1: g.k1, conf: 0 };
-      cur.text += (cur.text ? ' ' : '') + p.trim(); cur.k1 = Math.max(cur.k1, g.k1); cur.conf = Math.min(cur.conf, g.conf);
+      cur.text += (cur.text ? ' ' : '') + p.trim(); cur.k1 = Math.max(cur.k1, g.k1); cur.conf = Math.min(cur.conf, g.conf); cur.te = g.te;
       if ((SENT_END.test(cur.text) && words(cur.text) >= 4) || words(cur.text) >= 50){ sents.push(cur); cur = null; }
     }
   }
@@ -1045,7 +1045,7 @@ async function rbProcess(job){
   const fresh = keep.map(x => {
     const au = ch.slice(x.k0, Math.min(cut, x.k1 + 1)).map(c => c.id);
     const same = oldZh.get(x.text.toLowerCase().replace(/\W+/g, ''));
-    const y = { id: uid(), src: x.text, zh: same ? same.zh : '', status: same && same.status === 'done' ? 'done' : 'pending', t: Math.round(x.t), au, conf: x.conf, rebuilt: true };
+    const y = { id: uid(), src: x.text, zh: same ? same.zh : '', status: same && same.status === 'done' ? 'done' : 'pending', t: Math.round(x.t), te: Math.round(x.te || x.t), au, conf: x.conf, rebuilt: true };
     if (au.length && au.every(id => wOther.has(id))) y.spk = 'S';
     return y;
   });
@@ -1089,29 +1089,51 @@ function playChunk(f, tok){
     src.onended = () => res(); player.src = src; src.start();
   });
 }
+// 这一句在录音时间线上的起止（毫秒）。整理过的句子用识别给出的时间；边听边出的句子用它所在那几段录音的范围
+function segSpan(s, i, audIdx){
+  const x = s.segments[i];
+  if (x.ts != null && x.te != null) return [x.ts, x.te];
+  if (x.rebuilt && x.t){
+    let end = x.te;
+    if (end == null){ const n = s.segments[i + 1]; end = n && n.rebuilt && n.t > x.t ? Math.min(n.t, x.t + 40000) : null; }
+    if (end == null){ const ch = (x.au || []).map(id => audIdx.get(id)).filter(Boolean); end = ch.length ? Math.max(...ch.map(c => c.t)) : x.t + 12000; }
+    return [x.t, Math.max(end, x.t + 1200)];
+  }
+  const ch = (x.au || []).map(id => audIdx.get(id)).filter(Boolean);
+  if (!ch.length) return null;
+  return [Math.min(...ch.map(c => c.t - c.mu.byteLength / 16)), Math.max(...ch.map(c => c.t))];
+}
+let audCache = { sid: null, list: null, idx: null };
+async function audFor(s){
+  if (audCache.sid !== s.id || !audCache.list){ const list = await DB.audList(s.id); audCache = { sid: s.id, list, idx: new Map(list.map(a => [a.id, a])) }; }
+  return audCache;
+}
+// 只放点的这一句，放完就停
 async function playFrom(s, segId){
   if (recId){ toast('正在记录时不能放录音（会被麦克风录进去），先停止记录'); return; }
   stopPlay(); const tok = player.tok; player.sid = s.id;
   const AC = window.AudioContext || window.webkitAudioContext;
   if (!player.ctx) player.ctx = new AC();
   try{ await player.ctx.resume(); }catch(e){}
-  const i0 = s.segments.findIndex(x => x.id === segId); if (i0 < 0) return;
-  const played = new Set(); let any = false;
-  for (let i = i0; i < s.segments.length; i++){
-    const x = s.segments[i], ids = (x.au || []).filter(id => !played.has(id));
-    if (!ids.length) continue;
-    if (tok !== player.tok) return;
-    markPlaying(x.id);
-    for (const id of ids){
-      played.add(id);
-      const rec = await DB.audGet(s.id + '|' + id);
-      if (tok !== player.tok) return;
-      if (!rec) continue;
-      any = true; await playChunk(muDec(rec.mu), tok);
-      if (tok !== player.tok) return;
-    }
+  const i = s.segments.findIndex(x => x.id === segId); if (i < 0) return;
+  const { list, idx } = await audFor(s);
+  if (tok !== player.tok) return;
+  const span = list.length && segSpan(s, i, idx);
+  if (!span){ toast('这一句没有保存录音（录音只保留 30 天，旧版本记的没有录音）', 3500); return; }
+  const [t0, t1] = [span[0] - 300, span[1] + 400];
+  // 从覆盖这段时间的录音里，按时间截出这一句
+  const parts = [];
+  for (const c of list){
+    const dur = c.mu.byteLength / 16, cs = c.t - dur;
+    if (c.t <= t0 || cs >= t1) continue;
+    const f = muDec(c.mu), a = Math.max(0, Math.floor((t0 - cs) * 16)), b = Math.min(f.length, Math.ceil((t1 - cs) * 16));
+    if (b > a) parts.push(f.subarray(a, b));
   }
-  if (!any) toast('这一段没有保存录音（录音只保留 30 天，旧版本记的没有录音）', 3500);
+  if (!parts.length){ toast('这一句的录音已经找不到了', 3000); return; }
+  let n = 0; parts.forEach(p => n += p.length);
+  const all = new Float32Array(n); let o = 0; parts.forEach(p => { all.set(p, o); o += p.length; });
+  markPlaying(segId);
+  await playChunk(all, tok);
   if (tok === player.tok) stopPlay();
 }
 
@@ -1678,7 +1700,7 @@ async function keepAwake(){ try{ if ('wakeLock' in navigator && wantRun) wakeLoc
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') keepAwake(); });
 
 function startRec4(id){
-  stopPlay();
+  stopPlay(); audCache = { sid: null };
   if (useWhisper()){
     if (!settings.apiKey.trim()){ toast('先在设置里填好 API Key'); openSettings(); return; }
     if (recId && recId !== id) stopRec();
@@ -2446,7 +2468,7 @@ $('mTrim').onclick = async () => {
   s.segments = keep;
   const aud = await DB.audList(s.id);
   await new Promise(res => { try{ const tx = DB.db.transaction('audio', 'readwrite'); aud.filter(a => a.t > cut + 30000).forEach(a => tx.objectStore('audio').delete(a.k)); tx.oncomplete = res; tx.onerror = res; }catch(e){ res(); } });
-  markDirty(s); renderSide(); renderMain(); toast('已删掉 ' + n + ' 句');
+  audCache = { sid: null }; markDirty(s); renderSide(); renderMain(); toast('已删掉 ' + n + ' 句');
 };
 
 /* ================= 用录音重新识别整节课 =================
@@ -2456,7 +2478,7 @@ const muDec = buf => { const u = new Uint8Array(buf), f = new Float32Array(u.len
 function splitSentences(wins){
   const out = []; let cur = null, lastEnd = 0;
   const words = t => t.split(/\s+/).filter(Boolean).length;
-  const close = () => { if (cur && cur.text.trim()) out.push({ text: cur.text.trim(), t: cur.t, au: [...cur.au], conf: cur.conf }); cur = null; };
+  const close = () => { if (cur && cur.text.trim()) out.push({ text: cur.text.trim(), t: cur.t, te: cur.te, au: [...cur.au], conf: cur.conf }); cur = null; };
   for (const w of wins){
     if (cur && w.start - lastEnd > 8000) close();
     for (const g of (w.segs || [])){
@@ -2466,7 +2488,7 @@ function splitSentences(wins){
       for (const p of pieces){
         if (!p.trim()) continue;
         if (!cur) cur = { text: '', t: g.t, au: new Set(), conf: 0 };
-        cur.text += (cur.text ? ' ' : '') + p.trim(); w.ids.forEach(id => cur.au.add(id)); cur.conf = Math.min(cur.conf, g.conf);
+        cur.text += (cur.text ? ' ' : '') + p.trim(); w.ids.forEach(id => cur.au.add(id)); cur.conf = Math.min(cur.conf, g.conf); cur.te = g.te;
         const n = words(cur.text);
         if ((SENT_END.test(cur.text) && n >= 4) || n >= 45) close();
       }
@@ -2507,7 +2529,7 @@ async function rebuildFromAudio(s, show){
     }
     const absT = sec => { let t = w.start + sec * 1000; for (const [off, s0] of w.offs){ if (sec >= off) t = s0 + (sec - off) * 1000; } return t; };
     w.segs = (j && j.segments || []).filter(g => !(g.no_speech_prob > 0.6 && g.avg_logprob < -0.8) && !(g.compression_ratio > 2.4) && g.avg_logprob > -1.2)
-      .map(g => ({ text: cleanLetters(g.text), t: absT(g.start), conf: g.avg_logprob })).filter(g => g.text);
+      .map(g => ({ text: cleanLetters(g.text), t: absT(g.start), te: absT(g.end != null ? g.end : g.start), conf: g.avg_logprob })).filter(g => g.text);
     await sleep(3100);
   }
   const sents = splitSentences(wins).filter(x => !(x.conf < -0.95 && x.text.split(/\s+/).length <= 5));
@@ -2544,7 +2566,7 @@ async function rebuildFromAudio(s, show){
       }catch(e){}
     }
   }
-  return sents.map((x, i) => ({ id: uid(), src: x.text, zh: zh[i], status: zh[i] ? 'done' : 'err', errMsg: zh[i] ? '' : '翻译失败，可在菜单里重试', t: x.t, au: x.au, conf: x.conf, rebuilt: true }));
+  return sents.map((x, i) => ({ id: uid(), src: x.text, zh: zh[i], status: zh[i] ? 'done' : 'err', errMsg: zh[i] ? '' : '翻译失败，可在菜单里重试', t: x.t, te: x.te, au: x.au, conf: x.conf, rebuilt: true }));
 }
 $('playPill').onclick = () => stopPlay();
 $('mSlides').onclick = () => { const s = getS(viewId); closeMask('moreMask'); if (s) pickSlides(s); };
