@@ -1094,19 +1094,70 @@ function segSpan(s, i, audIdx){
   const x = s.segments[i];
   if (x.ts != null && x.te != null) return [x.ts, x.te];
   if (x.rebuilt && x.t){
-    let end = x.te;
-    if (end == null){ const n = s.segments[i + 1]; end = n && n.rebuilt && n.t > x.t ? Math.min(n.t, x.t + 40000) : null; }
-    if (end == null){ const ch = (x.au || []).map(id => audIdx.get(id)).filter(Boolean); end = ch.length ? Math.max(...ch.map(c => c.t)) : x.t + 12000; }
-    return [x.t, Math.max(end, x.t + 1200)];
+    if (x.te && x.te > x.t) return [x.t, x.te];
+    // 旧记录没存结束时间：按字数估计这句话说了多久（老师大约每秒 2.5 个词），也不超过下一句开始的时间
+    const words = (x.src || '').split(/\s+/).filter(Boolean).length;
+    let end = x.t + words * 420 + 1200;
+    const n = s.segments[i + 1]; if (n && n.rebuilt && n.t > x.t) end = Math.min(end, n.t);
+    return [x.t, Math.max(end, x.t + 1500)];
   }
   const ch = (x.au || []).map(id => audIdx.get(id)).filter(Boolean);
   if (!ch.length) return null;
-  return [Math.min(...ch.map(c => c.t - c.mu.byteLength / 16)), Math.max(...ch.map(c => c.t))];
+  const a = Math.min(...ch.map(c => c.t - c.mu.byteLength / 16)), b = Math.max(...ch.map(c => c.t));
+  const words = (x.src || '').split(/\s+/).filter(Boolean).length, est = words * 420 + 2500;
+  return [a, Math.min(b, a + Math.max(est, 4000))];
 }
 let audCache = { sid: null, list: null, idx: null };
 async function audFor(s){
   if (audCache.sid !== s.id || !audCache.list){ const list = await DB.audList(s.id); audCache = { sid: s.id, list, idx: new Map(list.map(a => [a.id, a])) }; }
   return audCache;
+}
+// 把候选录音交给识别（带逐词时间），在里面找到这一句话，得到精确的起止时间
+async function alignSeg(s, x, list, t0, t1){
+  if (!settings.asrKey || settings.asrEngine !== 'groq') return null;
+  const parts = [], offs = []; let o = 0;
+  for (const c of list){
+    const dur = c.mu.byteLength / 16, cs = c.t - dur;
+    if (c.t <= t0 || cs >= t1) continue;
+    const f = muDec(c.mu), a = Math.max(0, Math.floor((t0 - cs) * 16)), b = Math.min(f.length, Math.ceil((t1 - cs) * 16));
+    if (b <= a) continue;
+    parts.push(f.subarray(a, b)); offs.push([o, cs + a / 16]); o += (b - a) / 16000;
+  }
+  if (!parts.length || o < 0.5) return null;
+  const fd = new FormData();
+  fd.append('file', new Blob([wavOf(parts)], { type:'audio/wav' }), 'a.wav'); fd.append('model', 'whisper-large-v3-turbo');
+  fd.append('language', (s.lang || 'en').slice(0, 2)); fd.append('response_format', 'verbose_json'); fd.append('timestamp_granularities[]', 'word'); fd.append('timestamp_granularities[]', 'segment');
+  const r = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', { method:'POST', headers:{ Authorization:'Bearer ' + settings.asrKey.trim() }, body: fd });
+  if (!r.ok) return null;
+  const j = await r.json(), W = (j.words || []).filter(w => w.word);
+  if (!W.length) return null;
+  const nz = w => (w || '').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+  const S = (x.src || '').split(/\s+/).map(nz).filter(Boolean); if (!S.length) return null;
+  const Wn = W.map(w => nz(w.word));
+  // 在识别出的词里找最像这句话的一段（最长公共子序列），允许个别词听得不一样
+  const L = S.length, span = Math.min(Wn.length, Math.ceil(L * 1.6) + 4);
+  let best = null;
+  for (let i = 0; i < Wn.length; i++){
+    if (!S.slice(0, 4).includes(Wn[i])) continue;
+    const seg = Wn.slice(i, i + span), m = seg.length;
+    const dp = Array.from({ length: L + 1 }, () => new Uint16Array(m + 1));
+    for (let p = 1; p <= L; p++) for (let q = 1; q <= m; q++) dp[p][q] = S[p - 1] === seg[q - 1] ? dp[p - 1][q - 1] + 1 : Math.max(dp[p - 1][q], dp[p][q - 1]);
+    const hit = dp[L][m];
+    if (best && hit <= best.hit) continue;
+    // 回溯，找出第一个和最后一个对上的词（在 W 里的位置 + 在句子里的位置）
+    let p = L, q = m, first = null, last = null;
+    while (p > 0 && q > 0){
+      if (S[p - 1] === seg[q - 1]){ if (!last) last = [i + q - 1, p - 1]; first = [i + q - 1, p - 1]; p--; q--; }
+      else if (dp[p - 1][q] >= dp[p][q - 1]) p--; else q--;
+    }
+    if (first) best = { hit, first, last };
+  }
+  if (!best || best.hit < Math.max(2, L * 0.4)) return null;
+  // 句子开头/结尾有几个词没对上（多半是听成了别的词），按词数往外补
+  const fi = Math.max(0, best.first[0] - best.first[1]), li = Math.min(W.length - 1, best.last[0] + (L - 1 - best.last[1]));
+  best.first = fi; best.last = li;
+  const abs = sec => { let t = null; for (const [off, st] of offs){ if (sec >= off) t = st + (sec - off) * 1000; } return t; };
+  return [abs(W[best.first].start), abs(W[best.last].end)];
 }
 // 只放点的这一句，放完就停
 async function playFrom(s, segId){
@@ -1116,12 +1167,25 @@ async function playFrom(s, segId){
   if (!player.ctx) player.ctx = new AC();
   try{ await player.ctx.resume(); }catch(e){}
   const i = s.segments.findIndex(x => x.id === segId); if (i < 0) return;
+  const x = s.segments[i];
   const { list, idx } = await audFor(s);
   if (tok !== player.tok) return;
-  const span = list.length && segSpan(s, i, idx);
+  let span = list.length && segSpan(s, i, idx);
   if (!span){ toast('这一句没有保存录音（录音只保留 30 天，旧版本记的没有录音）', 3500); return; }
-  const [t0, t1] = [span[0] - 300, span[1] + 400];
-  // 从覆盖这段时间的录音里，按时间截出这一句
+  markPlaying(segId);
+  // 第一次点这句：在附近的录音里把这句话找出来，记住精确位置（之后再点就直接放）
+  if (x.ts == null || x.te == null){
+    const ch = (x.au || []).map(id => idx.get(id)).filter(Boolean);
+    let a = span[0] - 8000, b = span[1] + 8000;
+    if (ch.length){ a = Math.min(a, Math.min(...ch.map(c => c.t - c.mu.byteLength / 16))); b = Math.max(b, Math.max(...ch.map(c => c.t))); }
+    if (b - a > 60000){ a = Math.max(a, span[0] - 20000); b = Math.min(b, span[1] + 20000); }
+    try{
+      const al = await alignSeg(s, x, list, a, b);
+      if (al && al[0] != null && al[1] > al[0]){ x.ts = Math.round(al[0]); x.te = Math.round(al[1]); span = [x.ts, x.te]; markDirty(s); }
+    }catch(e){}
+    if (tok !== player.tok) return;
+  }
+  const [t0, t1] = [span[0] - 250, span[1] + 350];
   const parts = [];
   for (const c of list){
     const dur = c.mu.byteLength / 16, cs = c.t - dur;
@@ -1129,10 +1193,9 @@ async function playFrom(s, segId){
     const f = muDec(c.mu), a = Math.max(0, Math.floor((t0 - cs) * 16)), b = Math.min(f.length, Math.ceil((t1 - cs) * 16));
     if (b > a) parts.push(f.subarray(a, b));
   }
-  if (!parts.length){ toast('这一句的录音已经找不到了', 3000); return; }
+  if (!parts.length){ toast('这一句的录音已经找不到了', 3000); stopPlay(); return; }
   let n = 0; parts.forEach(p => n += p.length);
   const all = new Float32Array(n); let o = 0; parts.forEach(p => { all.set(p, o); o += p.length; });
-  markPlaying(segId);
   await playChunk(all, tok);
   if (tok === player.tok) stopPlay();
 }
