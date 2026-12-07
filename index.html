@@ -961,7 +961,7 @@ function rbAdd(sid, id, pcm, voiced){
   if (last && start - last.t > 8000) rbClose(false);          // 中间停了很久：前面那段先整理
   if (voiced < 0.2 && !wRB.buf.length) return;                 // 开头是纯噪音就不要了
   wRB.buf.push({ id, t, start, dur, pcm });
-  if (wRB.buf.reduce((a, c) => a + c.dur, 0) >= 25) rbClose(true);
+  if (wRB.buf.reduce((a, c) => a + c.dur, 0) >= 20) rbClose(true);
 }
 function rbClose(more){
   if (!wRB.buf.length) return;
@@ -1029,7 +1029,9 @@ async function rbProcess(job){
   const arr = s.segments;
   // 重听时 Whisper 偶尔会跳过某一小段：只替换“重听结果确实覆盖到”的那些行，没覆盖到的保留原样，免得把话弄丢
   const coveredIds = new Set(); keep.forEach(x => ch.slice(x.k0, Math.min(cut, x.k1 + 1)).forEach(c => coveredIds.add(c.id)));
-  const old = arr.filter(x => !x.rebuilt && x.au && x.au.length && x.au.every(id => coveredIds.has(id) || (wRB.doneIds && wRB.doneIds.has(id) && !done.has(id))));
+  const freshWords = new Set(keep.map(x => x.text).join(' ').toLowerCase().split(/\W+/).filter(w => w.length > 2));
+  const dupOf = x => { const w = x.src.toLowerCase().split(/\W+/).filter(w => w.length > 2); return w.length >= 3 && w.filter(v => freshWords.has(v)).length / w.length >= 0.75; };
+  const old = arr.filter(x => !x.rebuilt && x.au && x.au.length && (x.au.every(id => coveredIds.has(id) || (wRB.doneIds && wRB.doneIds.has(id) && !done.has(id))) || (x.au.some(id => done.has(id)) && dupOf(x))));
   const covered = arr.filter(x => x.au && x.au.some(id => done.has(id)));
   if (!keep.length && !old.length) return;
   // 整理后反而少了很多字：多半是这次没听好，保留原来的
@@ -1428,7 +1430,7 @@ let wMic = null, wAc = null, wProc = null, wSrc = null, wSeg = null, wSid = null
    不再用“音量够不够大”判断有没有人说话（坐后排、老师声音小时会一直判成没人说话）：
    一直录、按停顿切，交给 Whisper 判断，没人说话的段落由它的 no_speech 概率过滤掉 */
 const VADP = {
-  class:{ minLen:4000, pause:500, soft:11000, pause2:280, maxLen:18000 },
+  class:{ minLen:3000, pause:400, soft:6500, pause2:250, maxLen:9000 },   // 先快速出字；长句由“回听整理”拼完整
   chat: { minLen:2500, pause:400, soft:6000, pause2:250, maxLen:9000 },
   anime:{ minLen:1500, pause:350, soft:3500, pause2:220, maxLen:6000 }
 };
