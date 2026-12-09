@@ -953,6 +953,34 @@ function renderSeg(x, s){
    边听边出字时，录音被切成 5–18 秒的小段，长句会被拦腰切断、个别段还会因为网络或太小声被漏掉。
    这里把最近约 25 秒的录音拼起来，用完整版 Whisper 重新识别，按完整的句子替换掉刚才那几行。
    没说完的半句不急着替换，留到下一段一起听。 */
+// 去重：同一段话不要显示两遍（回听整理和边听边出有时会各出一份）
+const sigW = t => (t || '').toLowerCase().replace(/'/g, '').split(/\W+/).filter(Boolean);
+function inside(a, b){   // a 这句话（按顺序）基本完整地出现在 b 里
+  const A = sigW(a), B = sigW(b); if (A.length < 5 || B.length < A.length) return false;
+  let prev = new Array(B.length + 1).fill(0);
+  for (let i = 0; i < A.length; i++){ const cur = [0]; for (let k = 0; k < B.length; k++) cur.push(A[i] === B[k] ? prev[k] + 1 : Math.max(prev[k + 1], cur[k])); prev = cur; }
+  return prev[B.length] / A.length >= 0.85;
+}
+// 在 [i0, i1) 范围内，相隔 90 秒以内、一句被另一句包含的，删掉短的那句
+function dedupeRange(s, i0, i1, render){
+  const arr = s.segments; i0 = Math.max(0, i0); i1 = Math.min(arr.length, i1);
+  const drop = new Set();
+  for (let i = i0; i < i1; i++) for (let k = i + 1; k < i1; k++){
+    const a = arr[i], b = arr[k]; if (drop.has(a) || drop.has(b)) continue;
+    if ((b.t || 0) - (a.t || 0) > 150000) break;
+    if (Math.abs((b.t || 0) - (a.t || 0)) > 90000) continue;
+    const la = sigW(a.src).length, lb = sigW(b.src).length;
+    const [sm, bg] = la < lb || (la === lb && !a.rebuilt && b.rebuilt) ? [a, b] : [b, a];
+    if (inside(sm.src, bg.src)){
+      if (!bg.zh && sm.zh && sm.status === 'done' && sigW(sm.src).length === sigW(bg.src).length){ bg.zh = sm.zh; bg.status = 'done'; }
+      drop.add(sm);
+    }
+  }
+  if (!drop.size) return 0;
+  drop.forEach(x => { const n = render && segNodes.get(x.id); if (n){ if (player.segId === x.id) stopPlay(); n.remove(); segNodes.delete(x.id); } });
+  s.segments = arr.filter(x => !drop.has(x));
+  return drop.size;
+}
 const wRB = { on: false, sid: null, buf: [], carry: [], queue: [], busy: false };
 function rbAdd(sid, id, pcm, voiced){
   if (!wRB.on || sid !== wRB.sid) return;
@@ -1052,7 +1080,8 @@ async function rbProcess(job){
     return y;
   });
   s.segments.splice(pos, 0, ...fresh);
-  fresh.forEach(y => { renderSeg(y, s); if (y.status !== 'done') translate(y, s); });
+  dedupeRange(s, pos - 4, pos + fresh.length + 4, true);
+  fresh.filter(y => s.segments.includes(y)).forEach(y => { renderSeg(y, s); if (y.status !== 'done') translate(y, s); });
   markDirty(s);
   void covered;
 }
@@ -1378,6 +1407,9 @@ function addFinal(text, sid, meta){
   if (meta){ if (meta.au && meta.au.length) x.au = meta.au.slice(); if (meta.conf != null) x.conf = meta.conf; }
   // 这句来自“不是老师的声音”：先标成同学（生成笔记时还会结合内容再判断一次）
   if (x.au && x.au.length && x.au.every(id => wOther.has(id))) x.spk = 'S';
+  // 回听整理已经把这段录音整理过了（这行出得晚）、或者刚才的句子里已经有这句话：不再重复显示
+  if (x.au && x.au.length && wRB.on && wRB.doneIds && x.au.every(id => wRB.doneIds.has(id))) return;
+  if (s.segments.slice(-8).some(y => Math.abs(y.t - x.t) < 90000 && inside(x.src, y.src))) return;
   s.segments.push(x); markDirty(s);
   renderSeg(x, s); translate(x, s); scrollEnd();
   if (viewId === s.id) renderHeader();
@@ -2844,6 +2876,7 @@ if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.
     s.segments = s.segments.filter(x => x.src && !/^\s*(🎙|⏳)\s*(\d+\s*秒|正在听|识别中)/.test(x.src || '') &&
       !(x.conf !== undefined && x.conf < -0.95 && !x.fixed && (x.src || '').split(/\s+/).filter(Boolean).length <= 7) &&
       true);
+    if (s.scene === 'class' && s.segments.some(x => x.rebuilt)) dedupeRange(s, 0, s.segments.length, false);
     if (s.segments.length !== n) ch = true;
     if (ch) await DB.put(s);
   }
